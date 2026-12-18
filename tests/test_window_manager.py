@@ -2,12 +2,21 @@ import ctypes
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image, ImageDraw
 
-from window_manager import INPUT, compute_positioned_rect, find_resize_handle, normalized_to_virtual_desktop
+import config
+from window_manager import (
+    INPUT,
+    WindowManager,
+    compute_positioned_rect,
+    find_resize_handle,
+    find_tuner_button,
+    normalized_to_virtual_desktop,
+)
 
 
 class TestWindowManager(unittest.TestCase):
@@ -55,6 +64,44 @@ class TestWindowManager(unittest.TestCase):
         self.assertGreater(ax, 16000)
         self.assertLess(ax, 49000)
         self.assertAlmostEqual(ay, 32768, delta=60)
+
+    def test_find_tuner_button_matches_template_and_rejects_blank(self) -> None:
+        # Build a synthetic 32x28 tuning-fork-like template
+        tmpl = Image.new("L", (32, 28), 30)
+        tdraw = ImageDraw.Draw(tmpl)
+        tdraw.line([(20, 4), (12, 16)], fill=200, width=2)
+        tdraw.line([(25, 8), (16, 19)], fill=200, width=2)
+        tdraw.line([(14, 17), (7, 24)], fill=200, width=2)
+
+        # Place it in the top-right toolbar of a 1000x1000 dark plugin image
+        img = Image.new("RGB", (1000, 1000), (24, 24, 24))
+        img.paste(tmpl.convert("RGB"), (790, 60))
+
+        found = find_tuner_button(img, template_img=tmpl, threshold=0.8)
+        self.assertIsNotNone(found)
+        cx, cy, score = found
+        self.assertAlmostEqual(cx, 806, delta=2)
+        self.assertAlmostEqual(cy, 74, delta=2)
+        self.assertGreaterEqual(score, 0.9)
+
+        # Blank image should return None
+        blank = Image.new("RGB", (1000, 1000), (24, 24, 24))
+        self.assertIsNone(find_tuner_button(blank, template_img=tmpl, threshold=0.8))
+
+    def test_click_tuner_uses_cached_pos_or_fallback(self) -> None:
+        wm = WindowManager()
+        wm._tuner_rel_pos = (0.81, 0.08)
+        with patch.object(wm, "click_normalized", return_value=True) as mock_click:
+            self.assertTrue(wm.click_tuner())
+            mock_click.assert_called_once_with(0.81, 0.08)
+
+        wm._tuner_rel_pos = None
+        with (
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=None),
+            patch.object(wm, "click_normalized", return_value=True) as mock_click,
+        ):
+            self.assertTrue(wm.click_tuner())
+            mock_click.assert_called_once_with(*config.TUNER_ICON_REL_POS)
 
 
 if __name__ == "__main__":

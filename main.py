@@ -25,8 +25,7 @@ async def async_main() -> None:
     songs_manager = SongsManager(config.SONGS_DIR)
 
     def _trigger_tuner() -> None:
-        nx, ny = config.TUNER_ICON_REL_POS
-        ok = window_manager.click_normalized(nx, ny)
+        ok = window_manager.click_tuner()
         if not ok:
             print("[Tuner] SAVIHost window not ready for tuner toggle")
 

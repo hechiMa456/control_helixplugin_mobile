@@ -5,6 +5,7 @@ import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SONGS_DIR = os.path.join(BASE_DIR, "songs")
 WEB_DIR = os.path.join(BASE_DIR, "web")
+ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 
 # External tools and target plugin host
 LOOPMIDI_PATH = r"C:\EffectSystem\TobiasErichsen\loopMIDI\loopMIDI.exe"
@@ -36,8 +37,12 @@ DEFAULT_OUTPUT_LEVEL = 100
 # Tuner long-press CC trigger (e.g., TS/down long-press CC#19 or SS4 CC#10)
 TUNER_TOGGLE_CC = 19
 TUNER_TOGGLE_VALUES = (0,)
-# Normalized (x, y) inside Helix Stadium Native client area (Tuning fork icon)
+# Normalized (x, y) fallback inside Helix Stadium Native client area (Tuning fork icon)
 TUNER_ICON_REL_POS = (0.814, 0.026)
+TUNER_TEMPLATE_PATH = os.path.join(ASSETS_DIR, "tuner_icon.png")
+TUNER_MATCH_THRESHOLD = 0.70
+# Search ROI within detected plugin bounds: (x_min, y_min, x_max, y_max)
+TUNER_SEARCH_ROI = (0.55, 0.0, 0.98, 0.14)
 
 # Web server & streaming settings
 WEB_HOST = "0.0.0.0"

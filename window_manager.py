@@ -12,11 +12,13 @@ from ctypes import Structure, Union, c_int, c_long, c_size_t, c_uint, c_ulong, c
 from typing import Callable, Optional, Tuple
 
 import mss
+import numpy as np
 import psutil
 import win32con
 import win32gui
 import win32process
 import win32ui
+from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image
 
 import config
@@ -199,6 +201,77 @@ def find_resize_handle(img: Image.Image) -> Optional[Tuple[int, int, int, int]]:
     return (cx, cy, plug_w, plug_h)
 
 
+def find_tuner_button(
+    img: Image.Image,
+    template_img: Optional[Image.Image] = None,
+    threshold: float = config.TUNER_MATCH_THRESHOLD,
+    search_roi: Tuple[float, float, float, float] = config.TUNER_SEARCH_ROI,
+    scales: Tuple[float, ...] = (0.8, 0.9, 1.0, 1.1, 1.2),
+) -> Optional[Tuple[int, int, float]]:
+    """Locate the tuner button center (x, y, score) via multi-scale NCC template matching."""
+    if template_img is None:
+        if not os.path.isfile(config.TUNER_TEMPLATE_PATH):
+            return None
+        try:
+            with Image.open(config.TUNER_TEMPLATE_PATH) as tmpl_file:
+                template_img = tmpl_file.convert("L")
+        except Exception:
+            return None
+    else:
+        template_img = template_img.convert("L")
+
+    plug_w, plug_h = detect_plugin_bounds(img)
+    if plug_w < 100 or plug_h < 100:
+        return None
+
+    rx0 = max(0, min(plug_w - 1, int(plug_w * search_roi[0])))
+    ry0 = max(0, min(plug_h - 1, int(plug_h * search_roi[1])))
+    rx1 = max(rx0 + 1, min(plug_w, int(plug_w * search_roi[2])))
+    ry1 = max(ry0 + 1, min(plug_h, int(plug_h * search_roi[3])))
+
+    roi_gray = img.crop((rx0, ry0, rx1, ry1)).convert("L")
+    roi_arr = np.asarray(roi_gray, dtype=np.float32)
+    roi_h, roi_w = roi_arr.shape
+
+    base_tw, base_th = template_img.size
+    best_score = -1.0
+    best_center: Optional[Tuple[int, int]] = None
+
+    for scale in scales:
+        tw = max(8, int(round(base_tw * scale)))
+        th = max(8, int(round(base_th * scale)))
+        if tw >= roi_w or th >= roi_h:
+            continue
+
+        resized = template_img.resize((tw, th), Image.Resampling.BILINEAR)
+        tmpl_arr = np.asarray(resized, dtype=np.float32)
+        tmpl_norm = tmpl_arr - tmpl_arr.mean()
+        tmpl_denom = float(np.sqrt(np.sum(tmpl_norm * tmpl_norm)))
+        if tmpl_denom < 1e-6:
+            continue
+
+        windows = sliding_window_view(roi_arr, (th, tw))
+        win_means = windows.mean(axis=(2, 3), keepdims=True)
+        win_centered = windows - win_means
+        numer = np.sum(win_centered * tmpl_norm, axis=(2, 3))
+        win_denom = np.sqrt(np.sum(win_centered * win_centered, axis=(2, 3)))
+
+        valid = win_denom > 1e-6
+        scores = np.zeros_like(numer, dtype=np.float32)
+        scores[valid] = numer[valid] / (win_denom[valid] * tmpl_denom)
+
+        idx = int(np.argmax(scores))
+        py, px = np.unravel_index(idx, scores.shape)
+        score = float(scores[py, px])
+        if score > best_score:
+            best_score = score
+            best_center = (rx0 + int(px) + tw // 2, ry0 + int(py) + th // 2)
+
+    if best_center is None or best_score < threshold:
+        return None
+    return (best_center[0], best_center[1], best_score)
+
+
 def compute_positioned_rect(
     current_size: Tuple[int, int],
     target_pos: Tuple[int, int],
@@ -275,6 +348,7 @@ class WindowManager:
         self._is_dragging = False
         self._last_abs_pos: Tuple[int, int] = (0, 0)
         self._tls = threading.local()
+        self._tuner_rel_pos: Optional[Tuple[float, float]] = None
 
     def _get_sct(self) -> mss.mss:
         sct = getattr(self._tls, "sct", None)
@@ -486,6 +560,7 @@ class WindowManager:
             )
             cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
             print(f"[Window] aligned SAVIHost at ({x}, {y}), client={cr - cl}x{cb - ct}")
+            self.detect_and_cache_tuner_pos(hwnd)
             return True
         except Exception as exc:
             print(f"[Window] align error: {exc}")
@@ -660,6 +735,41 @@ class WindowManager:
                 abs_x, abs_y = self._last_abs_pos
                 _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
                 self._is_dragging = False
+
+    def detect_and_cache_tuner_pos(self, hwnd: Optional[int] = None) -> Optional[Tuple[float, float]]:
+        """Capture client area after resize/align and cache normalized tuner button coordinates."""
+        if hwnd is None:
+            hwnd = self.find_stadium_hwnd()
+        if not hwnd or win32gui.IsIconic(hwnd):
+            return None
+
+        img = self._capture_client_image(hwnd)
+        if img is None:
+            return None
+
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            return None
+
+        found = find_tuner_button(img)
+        if found is None:
+            print("[Window] tuner button not matched; using fallback coordinates")
+            return None
+
+        cx, cy, score = found
+        nx = max(0.0, min(1.0, cx / max(1, w - 1)))
+        ny = max(0.0, min(1.0, cy / max(1, h - 1)))
+        self._tuner_rel_pos = (nx, ny)
+        print(f"[Window] tuner button detected at ({cx}, {cy}) -> norm=({nx:.4f}, {ny:.4f}) score={score:.3f}")
+        return self._tuner_rel_pos
+
+    def click_tuner(self) -> bool:
+        """Click the tuner button using the detected position (or fallback to config)."""
+        pos = self._tuner_rel_pos
+        if pos is None:
+            pos = self.detect_and_cache_tuner_pos()
+        nx, ny = pos if pos is not None else config.TUNER_ICON_REL_POS
+        return self.click_normalized(nx, ny)
 
     def click_normalized(self, nx: float, ny: float, hold_sec: float = 0.03) -> bool:
         """Perform a left-click at normalized client-area coordinates."""
