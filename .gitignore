@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+~$*
+*.tmp
+songs/*.txt
+!songs/01_sample.txt

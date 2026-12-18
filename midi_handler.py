@@ -1,0 +1,229 @@
+"""MIDI input/output routing, CC#20 expression processing, Tuner trigger, and CC#22 Output Level."""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+from typing import Callable, Optional
+
+os.environ["MIDO_BACKEND"] = "mido.backends.rtmidi"
+
+import mido
+
+import config
+
+
+def convert_cc20_curve(cc_value: int, curve_type: str = "A") -> int:
+    """Apply exponential (A) or cubic-root (B) curve mapping to CC#20 values."""
+    if cc_value < 1:
+        return 0
+    if cc_value > 125:
+        return 127
+    normalized = (cc_value - 1) / 124.0
+    if curve_type == "B":
+        result = (normalized ** (1.0 / 3.0)) * 127.0
+    else:
+        result = (normalized ** 3) * 127.0
+    return min(127, max(0, int(result)))
+
+
+class MidiHandler:
+    """Handles MIDI Captain -> loopPYtoHX routing, CC#20 transforms, CC#22 output level, and Tuner click."""
+
+    def __init__(self, on_tuner_trigger: Optional[Callable[[], None]] = None) -> None:
+        self._on_tuner_trigger = on_tuner_trigger
+        self._out_lock = threading.Lock()
+        self._timer_lock = threading.Lock()
+
+        self._inport = None
+        self._outport = None
+        self._input_port_name: Optional[str] = None
+        self._output_port_name: Optional[str] = None
+
+        self._cc20_above_threshold = False
+        self._cc20_below_timer: Optional[threading.Timer] = None
+        self._cc20_threshold = config.CC20_THRESHOLD
+        self._cc20_timer_delay = config.CC20_TIMER_DELAY
+
+        self._output_level = config.DEFAULT_OUTPUT_LEVEL
+        self._stop_event = threading.Event()
+        self._action_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._worker_thread: Optional[threading.Thread] = None
+
+    @property
+    def output_level(self) -> int:
+        return self._output_level
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self._inport and not self._inport.closed and self._outport and not self._outport.closed)
+
+    def get_status(self) -> dict:
+        return {
+            "connected": self.is_connected,
+            "input_port": self._input_port_name,
+            "output_port": self._output_port_name,
+            "output_level": self._output_level,
+        }
+
+    def _debug(self, msg: str) -> None:
+        if config.DEBUG_MODE:
+            print(msg)
+
+    def _find_port(self, names: list[str], query: str) -> Optional[str]:
+        for name in names:
+            if query in name:
+                return name
+        return None
+
+    def _action_worker(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                fn = self._action_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[MIDI Action] error: {exc}")
+            finally:
+                self._action_queue.task_done()
+
+    def start(self, wait_output_timeout: float = config.LOOPMIDI_WAIT_TIMEOUT) -> bool:
+        """Open MIDI input/output ports and start background action worker."""
+        self._stop_event.clear()
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            self._worker_thread = threading.Thread(target=self._action_worker, daemon=True)
+            self._worker_thread.start()
+
+        deadline = time.monotonic() + wait_output_timeout
+        output_name = None
+        while time.monotonic() < deadline:
+            output_name = self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME)
+            if output_name:
+                break
+            time.sleep(0.3)
+
+        input_name = self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME)
+
+        if output_name:
+            try:
+                self._outport = mido.open_output(output_name)
+                self._output_port_name = output_name
+                print(f"[MIDI] opened output port: {output_name}")
+            except OSError as exc:
+                print(f"[MIDI] failed to open output '{output_name}': {exc}")
+        else:
+            print(f"[MIDI] output port containing '{config.SEARCH_OUTPUT_PORT_NAME}' not found")
+
+        if input_name:
+            try:
+                self._inport = mido.open_input(input_name, callback=self._on_midi_message)
+                self._input_port_name = input_name
+                print(f"[MIDI] opened input port: {input_name}")
+            except OSError as exc:
+                print(f"[MIDI] failed to open input '{input_name}': {exc}")
+        else:
+            print(f"[MIDI] input port containing '{config.SEARCH_INPUT_PORT_NAME}' not found")
+
+        return self.is_connected
+
+    def stop(self) -> None:
+        """Close MIDI ports and cancel timers."""
+        self._stop_event.set()
+        with self._timer_lock:
+            if self._cc20_below_timer:
+                self._cc20_below_timer.cancel()
+                self._cc20_below_timer = None
+
+        if self._inport and not self._inport.closed:
+            try:
+                self._inport.close()
+            except Exception:
+                pass
+        self._inport = None
+
+        with self._out_lock:
+            if self._outport and not self._outport.closed:
+                try:
+                    self._outport.close()
+                except Exception:
+                    pass
+            self._outport = None
+        print("[MIDI] stopped")
+
+    def send_cc(self, control: int, value: int, channel: int = 0) -> bool:
+        """Thread-safely send a MIDI CC message to the virtual output port."""
+        val = max(0, min(127, int(value)))
+        ctl = max(0, min(127, int(control)))
+        ch = max(0, min(15, int(channel)))
+        msg = mido.Message("control_change", channel=ch, control=ctl, value=val)
+        with self._out_lock:
+            if not self._outport or self._outport.closed:
+                return False
+            try:
+                self._outport.send(msg)
+                self._debug(f"[MIDI TX] ch={ch} CC#{ctl} val={val}")
+                return True
+            except Exception as exc:
+                print(f"[MIDI TX] CC#{ctl} send error: {exc}")
+                return False
+
+    def send_output_level(self, value: int) -> int:
+        """Send Output Level (CC#22) to Helix Stadium Native and store latest value."""
+        clamped = max(0, min(127, int(value)))
+        self._output_level = clamped
+        self.send_cc(config.OUTPUT_LEVEL_CC, clamped, channel=0)
+        return clamped
+
+    def handle_cc20_threshold(self, cc_value: int) -> None:
+        """Transform CC#20 into A/B curves (CC#30/31) and threshold switch (CC#33)."""
+        self.send_cc(30, convert_cc20_curve(cc_value, "A"))
+        self.send_cc(31, convert_cc20_curve(cc_value, "B"))
+
+        with self._timer_lock:
+            if cc_value > self._cc20_threshold:
+                if not self._cc20_above_threshold:
+                    self._cc20_above_threshold = True
+                    self.send_cc(33, 127)
+                if self._cc20_below_timer:
+                    self._cc20_below_timer.cancel()
+                    self._cc20_below_timer = None
+            elif self._cc20_above_threshold:
+                self._cc20_above_threshold = False
+                if self._cc20_below_timer:
+                    self._cc20_below_timer.cancel()
+
+                def _send_zero() -> None:
+                    self.send_cc(33, 0)
+                    with self._timer_lock:
+                        self._cc20_below_timer = None
+
+                timer = threading.Timer(self._cc20_timer_delay, _send_zero)
+                timer.daemon = True
+                timer.start()
+                self._cc20_below_timer = timer
+
+    def handle_cc_message(self, cc_number: int, cc_value: int, channel: int = 0) -> None:
+        """Process an incoming CC message from MIDI Captain."""
+        self._debug(f"[MIDI RX] ch={channel} CC#{cc_number} val={cc_value}")
+
+        # Pass-through to loopPYtoHX
+        self.send_cc(cc_number, cc_value, channel=channel)
+
+        if cc_number == config.OUTPUT_LEVEL_CC:
+            self._output_level = max(0, min(127, int(cc_value)))
+        elif cc_number == 20:
+            self.handle_cc20_threshold(cc_value)
+        elif cc_number == config.TUNER_TOGGLE_CC and cc_value in config.TUNER_TOGGLE_VALUES:
+            if self._on_tuner_trigger:
+                self._action_queue.put(self._on_tuner_trigger)
+
+    def _on_midi_message(self, message: mido.Message) -> None:
+        try:
+            if message.type == "control_change":
+                self.handle_cc_message(message.control, message.value, getattr(message, "channel", 0))
+        except Exception as exc:
+            print(f"[MIDI RX] fatal error: {exc}")

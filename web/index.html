@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <title>Helix Stadium Control</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Navigation Tabs -->
+    <header class="top-nav">
+      <div class="tab-group" role="tablist">
+        <button id="tab-btn-live" class="tab-btn active" role="tab" aria-selected="true">本番</button>
+        <button id="tab-btn-remote" class="tab-btn" role="tab" aria-selected="false">リモート操作</button>
+      </div>
+      <div class="status-pills">
+        <span id="ws-badge" class="status-dot offline" title="WebSocket">WS</span>
+        <span id="midi-badge" class="status-dot offline" title="MIDI">MIDI</span>
+      </div>
+    </header>
+
+    <!-- Tab 1: Live / Lyrics & Chords -->
+    <section id="tab-live" class="tab-panel active">
+      <div class="live-toolbar">
+        <button id="btn-open-songs" class="song-select-btn" type="button">
+          <span id="current-song-title">曲を選択</span>
+          <span class="chevron">▾</span>
+        </button>
+        <div class="speed-controls">
+          <button id="btn-speed-down" class="mini-btn" type="button" aria-label="遅く">－</button>
+          <span id="speed-label" class="speed-label">35</span>
+          <button id="btn-speed-up" class="mini-btn" type="button" aria-label="速く">＋</button>
+          <button id="btn-speed-save" class="mini-btn accent" type="button">保存</button>
+        </div>
+      </div>
+
+      <div id="scroll-status-bar" class="scroll-status-bar">
+        <span id="scroll-status-text">停止中（歌詞エリアをタップで開始）</span>
+      </div>
+
+      <!-- Tap-only lyrics & chord viewport -->
+      <main id="lyrics-viewport" class="lyrics-viewport" tabindex="0">
+        <div id="lyrics-content" class="lyrics-content"></div>
+      </main>
+
+      <!-- Separated bottom Output Level slider (CC#22) -->
+      <footer class="output-footer">
+        <div class="output-header">
+          <label for="output-level-slider">Output Level (CC#22)</label>
+          <span id="output-level-value">100</span>
+        </div>
+        <input
+          id="output-level-slider"
+          class="output-slider"
+          type="range"
+          min="0"
+          max="127"
+          step="1"
+          value="100"
+        />
+      </footer>
+    </section>
+
+    <!-- Tab 2: Remote Control -->
+    <section id="tab-remote" class="tab-panel">
+      <div class="remote-toolbar">
+        <div class="zoom-group">
+          <button class="zoom-btn active" data-zoom="1" type="button">1.0x</button>
+          <button class="zoom-btn" data-zoom="1.5" type="button">1.5x</button>
+          <button class="zoom-btn" data-zoom="2" type="button">2.0x</button>
+          <button class="zoom-btn" data-zoom="2.5" type="button">2.5x</button>
+        </div>
+        <div class="mode-group">
+          <button id="btn-remote-mode" class="mode-btn control-mode" type="button">操作モード</button>
+          <button id="btn-align-window" class="mini-btn" type="button" title="PCウィンドウ再整列">整列</button>
+        </div>
+      </div>
+
+      <div id="remote-stage" class="remote-stage">
+        <canvas id="remote-canvas"></canvas>
+        <div id="remote-placeholder" class="remote-placeholder">映像待機中...</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Song Picker & Editor Modal -->
+  <div id="song-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">曲リスト</h2>
+        <button id="btn-close-modal" class="mini-btn" type="button">✕</button>
+      </div>
+
+      <!-- List View -->
+      <div id="song-list-view" class="modal-body">
+        <div class="modal-actions-top">
+          <button id="btn-new-song" class="primary-btn" type="button">＋ 新規追加</button>
+          <button id="btn-edit-current" class="secondary-btn" type="button">現在の曲を編集</button>
+        </div>
+        <ul id="song-list" class="song-list"></ul>
+      </div>
+
+      <!-- Editor View -->
+      <form id="song-editor-view" class="modal-body hidden">
+        <input type="hidden" id="edit-song-id" />
+        <label class="field-label">
+          曲名
+          <input id="edit-song-title" type="text" required placeholder="例: サンプル曲" />
+        </label>
+        <div class="field-row">
+          <label class="field-label">
+            アーティスト
+            <input id="edit-song-artist" type="text" placeholder="任意" />
+          </label>
+          <label class="field-label small">
+            スクロール速度
+            <input id="edit-song-speed" type="number" min="5" max="200" step="1" value="35" />
+          </label>
+        </div>
+        <label class="field-label">
+          歌詞・コード（ChordWiki / [Am] 形式・コピペ両対応）
+          <textarea id="edit-song-body" rows="10" placeholder="[Am]歌詞テキスト..."></textarea>
+        </label>
+        <div class="editor-actions">
+          <button id="btn-delete-song" class="danger-btn" type="button">削除</button>
+          <div class="spacer"></div>
+          <button id="btn-cancel-edit" class="secondary-btn" type="button">戻る</button>
+          <button id="btn-save-song" class="primary-btn" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
