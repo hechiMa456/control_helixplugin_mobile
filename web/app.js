@@ -1,13 +1,14 @@
 import { initLiveTab } from "/live_tab.js";
 import { initRemoteTab } from "/remote_tab.js";
 
-// Block all multi-touch / pinch-zoom gestures globally
+// Block multi-touch / pinch-zoom globally EXCEPT on the remote canvas (custom pinch/pan)
 document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
 document.addEventListener("gesturechange", (e) => e.preventDefault(), { passive: false });
 document.addEventListener("gestureend", (e) => e.preventDefault(), { passive: false });
 document.addEventListener(
   "touchstart",
   (e) => {
+    if (e.target && e.target.closest && e.target.closest("#remote-canvas")) return;
     if (e.touches && e.touches.length > 1) {
       e.preventDefault();
     }
@@ -17,6 +18,7 @@ document.addEventListener(
 document.addEventListener(
   "touchmove",
   (e) => {
+    if (e.target && e.target.closest && e.target.closest("#remote-canvas")) return;
     if (e.touches && e.touches.length > 1) {
       e.preventDefault();
     }
@@ -29,7 +31,9 @@ if ("serviceWorker" in navigator) {
 }
 
 const wsBadge = document.getElementById("ws-badge");
-const midiBadge = document.getElementById("midi-badge");
+const midiInBadge = document.getElementById("midi-in-badge");
+const midiOutBadge = document.getElementById("midi-out-badge");
+const audioBadge = document.getElementById("audio-badge");
 const tabBtnLive = document.getElementById("tab-btn-live");
 const tabBtnRemote = document.getElementById("tab-btn-remote");
 const tabLivePanel = document.getElementById("tab-live");
@@ -52,7 +56,9 @@ function sendJson(payload) {
 const liveTab = initLiveTab();
 const remoteTab = initRemoteTab({
   sendPointer: (type, x, y) => sendJson({ type, x, y }),
+  sendRightClick: (x, y) => sendJson({ type: "right_click", x, y }),
   sendAlignWindow: () => sendJson({ type: "align_window" }),
+  sendRestartStadium: () => sendJson({ type: "restart_stadium" }),
 });
 
 function setActiveTab(tab) {
@@ -139,7 +145,12 @@ function connectWebSocket() {
       try {
         const data = JSON.parse(event.data);
         if (data.type === "state") {
-          setBadge(midiBadge, data.midi_connected);
+          const inOk = typeof data.midi_input_ok === "boolean" ? data.midi_input_ok : data.midi_connected;
+          const outOk = typeof data.midi_output_ok === "boolean" ? data.midi_output_ok : data.midi_connected;
+          setBadge(midiInBadge, inOk);
+          setBadge(midiOutBadge, outOk);
+          setBadge(audioBadge, data.audio_ok);
+          remoteTab.setRestarting(Boolean(data.restarting));
           if (!isSliderDragging && typeof data.output_level === "number") {
             outputSlider.value = String(data.output_level);
             outputValueLabel.textContent = String(data.output_level);
@@ -161,7 +172,10 @@ function connectWebSocket() {
 
   ws.onclose = () => {
     setBadge(wsBadge, false);
-    setBadge(midiBadge, false);
+    setBadge(midiInBadge, false);
+    setBadge(midiOutBadge, false);
+    setBadge(audioBadge, false);
+    remoteTab.setRestarting(false);
     setTimeout(connectWebSocket, 1200);
   };
 

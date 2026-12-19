@@ -76,6 +76,16 @@ class TestMidiHandler(unittest.TestCase):
         finally:
             handler.stop()
 
+    def test_status_reports_individual_ports_and_pytohsn(self) -> None:
+        self.assertEqual(config.SEARCH_OUTPUT_PORT_NAME, "PYtoHSN")
+        handler = MidiHandler()
+        fake_out = FakeMidiOut()
+        handler._outport = fake_out
+        status = handler.get_status()
+        self.assertFalse(status["connected"])
+        self.assertFalse(status["input_connected"])
+        self.assertTrue(status["output_connected"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import sys
+import threading
+from logging.handlers import RotatingFileHandler
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
@@ -18,38 +21,137 @@ from web_server import WebServer
 from window_manager import WindowManager, enable_dpi_awareness
 
 
+class _TeeStream:
+    """Mirror stdout/stderr to both console and a rotating file logger with timestamps."""
+
+    def __init__(self, stream, logger: logging.Logger, level: int, lock: threading.Lock) -> None:
+        self._stream = stream
+        self._logger = logger
+        self._level = level
+        self._lock = lock
+        self._buf = ""
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        with self._lock:
+            if self._stream is not None:
+                try:
+                    self._stream.write(data)
+                except Exception:
+                    pass
+            self._buf += data
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                if line:
+                    self._logger.log(self._level, line)
+        return len(data)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._buf:
+                self._logger.log(self._level, self._buf)
+                self._buf = ""
+            if self._stream is not None:
+                try:
+                    self._stream.flush()
+                except Exception:
+                    pass
+
+    def isatty(self) -> bool:
+        return bool(self._stream and getattr(self._stream, "isatty", lambda: False)())
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._stream, "encoding", "utf-8")
+
+
+def setup_logging() -> str:
+    """Configure rotating timestamped log file under config.LOG_DIR and tee stdout/stderr."""
+    os.makedirs(config.LOG_DIR, exist_ok=True)
+    logger = logging.getLogger("controlgui")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    if not logger.handlers:
+        handler = RotatingFileHandler(
+            config.LOG_FILE,
+            maxBytes=config.LOG_MAX_BYTES,
+            backupCount=config.LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+
+    if not isinstance(sys.stdout, _TeeStream):
+        lock = threading.Lock()
+        sys.stdout = _TeeStream(sys.stdout, logger, logging.INFO, lock)  # type: ignore[assignment]
+        sys.stderr = _TeeStream(sys.stderr, logger, logging.ERROR, lock)  # type: ignore[assignment]
+    return config.LOG_FILE
+
+
 async def async_main() -> None:
     enable_dpi_awareness()
 
     window_manager = WindowManager()
     songs_manager = SongsManager(config.SONGS_DIR)
 
+    loop = asyncio.get_running_loop()
+
     def _trigger_tuner() -> None:
         ok = window_manager.click_tuner()
         if not ok:
             print("[Tuner] SAVIHost window not ready for tuner toggle")
 
-    midi_handler = MidiHandler(on_tuner_trigger=_trigger_tuner)
+    web_server_ref: list[WebServer] = []
+
+    def _on_midi_status_change() -> None:
+        if web_server_ref:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(web_server_ref[0].broadcast_state())
+            )
+
+    midi_handler = MidiHandler(
+        on_tuner_trigger=_trigger_tuner,
+        on_status_change=_on_midi_status_change,
+    )
     web_server = WebServer(
         window_manager=window_manager,
         midi_handler=midi_handler,
         songs_manager=songs_manager,
     )
+    web_server_ref.append(web_server)
 
-    # 1. Start loopMIDI and SAVIHost (Helix Stadium Native)
+    # 1. Start loopMIDI and wait for MIDI ports + Audio IF before launching SAVIHost
     window_manager.start_loopmidi()
-    await asyncio.sleep(1.5)
+    print(
+        f"[Startup] waiting for devices "
+        f"(OUT={config.SEARCH_OUTPUT_PORT_NAME}, IN={config.SEARCH_INPUT_PORT_NAME}, "
+        f"IF={config.AUDIO_DEVICE_KEYWORD}, timeout={config.DEVICE_WAIT_TIMEOUT}s)..."
+    )
+    deadline = loop.time() + config.DEVICE_WAIT_TIMEOUT
+    out_ok = in_ok = audio_ok = False
+    while loop.time() < deadline:
+        if not (out_ok and in_ok):
+            out_ok, in_ok = await loop.run_in_executor(None, lambda: midi_handler.wait_for_ports(timeout=0.5))
+        if not audio_ok:
+            audio_ok = await loop.run_in_executor(None, lambda: window_manager.get_audio_status(force_refresh=True))
+        if out_ok and in_ok and audio_ok:
+            break
+        await asyncio.sleep(0.5)
+    print(f"[Startup] device check: OUT={out_ok} IN={in_ok} IF={audio_ok}")
+
+    # 2. Start and align SAVIHost (Helix Stadium Native) + detect tuner button
     window_manager.start_and_align_stadium()
 
-    # 2. Start MIDI listener/router
+    # 3. Start MIDI listener/router (with background auto-reconnect)
     midi_handler.start()
 
-    # 3. Start HTTP + WebSocket server
+    # 4. Start HTTP + WebSocket server
     await web_server.start(host=config.WEB_HOST, port=config.WEB_PORT)
     print("ControlGUI V0.0 is running. Press Ctrl+C to stop.")
 
     stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
 
     def _request_stop(*_args: object) -> None:
         stop_event.set()
@@ -68,11 +170,17 @@ async def async_main() -> None:
 
 
 def main() -> None:
+    log_path = setup_logging()
+    print(f"=== ControlGUI V0.0 session started (log: {log_path}) ===")
     try:
         asyncio.run(async_main())
     except KeyboardInterrupt:
         pass
     print("ControlGUI V0.0 stopped.")
+    if hasattr(sys.stdout, "flush"):
+        sys.stdout.flush()
+    if hasattr(sys.stderr, "flush"):
+        sys.stderr.flush()
 
 
 if __name__ == "__main__":

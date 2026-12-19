@@ -6,25 +6,38 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SONGS_DIR = os.path.join(BASE_DIR, "songs")
 WEB_DIR = os.path.join(BASE_DIR, "web")
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+LOG_FILE = os.path.join(LOG_DIR, "controlgui.log")
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
 
 # External tools and target plugin host
-LOOPMIDI_PATH = r"C:\EffectSystem\TobiasErichsen\loopMIDI\loopMIDI.exe"
+LOOPMIDI_PATH = r"C:\Program Files (x86)\Tobias Erichsen\loopMIDI\loopMIDI.exe"
 LOOPMIDI_EXE_NAME = "loopMIDI.exe"
 
 STADIUM_EXE_PATH = r"C:\EffectSystem\HelixStadiumNative\Helix Stadium Native (x64).exe"
 STADIUM_EXE_NAME = "Helix Stadium Native (x64).exe"
 STADIUM_TITLE_KEYWORDS = ("Helix Stadium Native",)
+# External audio/MIDI control panel executables to auto-focus during remote streaming
+AUX_DIALOG_EXE_NAMES = ("zmuac2audiocp.exe",)
 
 # Target window alignment & auto-resize via plugin bottom-right handle drag
 WINDOW_TARGET_POS = (0, 0)
 WINDOW_AUTO_RESIZE = True
-WINDOW_TARGET_CLIENT_SIZE = (980, 1080)  # Clamped automatically to monitor work area
+WINDOW_MAX_PORTRAIT = True  # Maximize height to monitor work area & drag width to plugin minimum
+WINDOW_MIN_WIDTH_TARGET = 300  # Drag goal (clamped by plugin's own minimum width)
+WINDOW_TARGET_CLIENT_SIZE = (980, 1080)  # Used only when WINDOW_MAX_PORTRAIT is False
 CAPTURE_CLIENT_AREA_ONLY = True
-CAPTURE_USE_PRINT_WINDOW = True
+CAPTURE_USE_PRINT_WINDOW = False
 
 # MIDI port matching
 SEARCH_INPUT_PORT_NAME = "Midi Captain"
-SEARCH_OUTPUT_PORT_NAME = "loopPYtoHX"
+SEARCH_OUTPUT_PORT_NAME = "PYtoHSN"
+
+# Audio interface PnP matching & startup device polling
+AUDIO_DEVICE_KEYWORD = "ZOOM UAC-2"
+DEVICE_WAIT_TIMEOUT = 15.0
+MIDI_RECONNECT_INTERVAL = 3.0
 
 # CC#20 expression curve & threshold settings
 CC20_THRESHOLD = 5

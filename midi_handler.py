@@ -32,9 +32,15 @@ def convert_cc20_curve(cc_value: int, curve_type: str = "A") -> int:
 class MidiHandler:
     """Handles MIDI Captain -> loopPYtoHX routing, CC#20 transforms, CC#22 output level, and Tuner click."""
 
-    def __init__(self, on_tuner_trigger: Optional[Callable[[], None]] = None) -> None:
+    def __init__(
+        self,
+        on_tuner_trigger: Optional[Callable[[], None]] = None,
+        on_status_change: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._on_tuner_trigger = on_tuner_trigger
+        self._on_status_change = on_status_change
         self._out_lock = threading.Lock()
+        self._in_lock = threading.Lock()
         self._timer_lock = threading.Lock()
 
         self._inport = None
@@ -51,18 +57,29 @@ class MidiHandler:
         self._stop_event = threading.Event()
         self._action_queue: queue.Queue[Callable[[], None]] = queue.Queue()
         self._worker_thread: Optional[threading.Thread] = None
+        self._reconnect_thread: Optional[threading.Thread] = None
 
     @property
     def output_level(self) -> int:
         return self._output_level
 
     @property
+    def input_connected(self) -> bool:
+        return bool(self._inport and not self._inport.closed)
+
+    @property
+    def output_connected(self) -> bool:
+        return bool(self._outport and not self._outport.closed)
+
+    @property
     def is_connected(self) -> bool:
-        return bool(self._inport and not self._inport.closed and self._outport and not self._outport.closed)
+        return self.input_connected and self.output_connected
 
     def get_status(self) -> dict:
         return {
             "connected": self.is_connected,
+            "input_connected": self.input_connected,
+            "output_connected": self.output_connected,
             "input_port": self._input_port_name,
             "output_port": self._output_port_name,
             "output_level": self._output_level,
@@ -91,42 +108,80 @@ class MidiHandler:
             finally:
                 self._action_queue.task_done()
 
+    def wait_for_ports(self, timeout: float = config.DEVICE_WAIT_TIMEOUT) -> tuple[bool, bool]:
+        """Poll until configured MIDI output and input ports are visible (or timeout expires)."""
+        deadline = time.monotonic() + timeout
+        out_ok = False
+        in_ok = False
+        while time.monotonic() < deadline:
+            out_ok = bool(self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME))
+            in_ok = bool(self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME))
+            if out_ok and in_ok:
+                break
+            time.sleep(0.3)
+        return (out_ok, in_ok)
+
+    def _try_open_ports(self, log_missing: bool = False) -> bool:
+        """Open missing input/output MIDI ports. Returns True if connection state changed."""
+        changed = False
+        if not self.output_connected:
+            output_name = self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME)
+            if output_name:
+                try:
+                    with self._out_lock:
+                        self._outport = mido.open_output(output_name)
+                        self._output_port_name = output_name
+                    print(f"[MIDI] opened output port: {output_name}")
+                    changed = True
+                except OSError as exc:
+                    print(f"[MIDI] failed to open output '{output_name}': {exc}")
+            elif log_missing:
+                print(f"[MIDI] output port containing '{config.SEARCH_OUTPUT_PORT_NAME}' not found")
+
+        if not self.input_connected:
+            input_name = self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME)
+            if input_name:
+                try:
+                    with self._in_lock:
+                        self._inport = mido.open_input(input_name, callback=self._on_midi_message)
+                        self._input_port_name = input_name
+                    print(f"[MIDI] opened input port: {input_name}")
+                    changed = True
+                except OSError as exc:
+                    print(f"[MIDI] failed to open input '{input_name}': {exc}")
+            elif log_missing:
+                print(f"[MIDI] input port containing '{config.SEARCH_INPUT_PORT_NAME}' not found")
+
+        if changed and self._on_status_change:
+            try:
+                self._on_status_change()
+            except Exception:
+                pass
+        return changed
+
+    def _reconnect_loop(self) -> None:
+        while not self._stop_event.wait(config.MIDI_RECONNECT_INTERVAL):
+            if not self.is_connected:
+                self._try_open_ports(log_missing=False)
+
     def start(self, wait_output_timeout: float = config.LOOPMIDI_WAIT_TIMEOUT) -> bool:
-        """Open MIDI input/output ports and start background action worker."""
+        """Open MIDI input/output ports and start background action/reconnect workers."""
         self._stop_event.clear()
         if self._worker_thread is None or not self._worker_thread.is_alive():
             self._worker_thread = threading.Thread(target=self._action_worker, daemon=True)
             self._worker_thread.start()
 
         deadline = time.monotonic() + wait_output_timeout
-        output_name = None
         while time.monotonic() < deadline:
-            output_name = self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME)
-            if output_name:
+            if self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME):
                 break
             time.sleep(0.3)
 
-        input_name = self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME)
+        self._try_open_ports(log_missing=True)
 
-        if output_name:
-            try:
-                self._outport = mido.open_output(output_name)
-                self._output_port_name = output_name
-                print(f"[MIDI] opened output port: {output_name}")
-            except OSError as exc:
-                print(f"[MIDI] failed to open output '{output_name}': {exc}")
-        else:
-            print(f"[MIDI] output port containing '{config.SEARCH_OUTPUT_PORT_NAME}' not found")
-
-        if input_name:
-            try:
-                self._inport = mido.open_input(input_name, callback=self._on_midi_message)
-                self._input_port_name = input_name
-                print(f"[MIDI] opened input port: {input_name}")
-            except OSError as exc:
-                print(f"[MIDI] failed to open input '{input_name}': {exc}")
-        else:
-            print(f"[MIDI] input port containing '{config.SEARCH_INPUT_PORT_NAME}' not found")
+        if self._reconnect_thread is None or not self._reconnect_thread.is_alive():
+            self._reconnect_thread = threading.Thread(target=self._reconnect_loop, daemon=True)
+            self._reconnect_thread.start()
 
         return self.is_connected
 
@@ -138,12 +193,13 @@ class MidiHandler:
                 self._cc20_below_timer.cancel()
                 self._cc20_below_timer = None
 
-        if self._inport and not self._inport.closed:
-            try:
-                self._inport.close()
-            except Exception:
-                pass
-        self._inport = None
+        with self._in_lock:
+            if self._inport and not self._inport.closed:
+                try:
+                    self._inport.close()
+                except Exception:
+                    pass
+            self._inport = None
 
         with self._out_lock:
             if self._outport and not self._outport.closed:

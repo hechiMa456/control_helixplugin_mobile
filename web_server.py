@@ -37,6 +37,7 @@ class WebServer:
         self._stream_task: Optional[asyncio.Task] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
+        self._restarting = False
 
         self.app = self._build_app()
 
@@ -92,9 +93,17 @@ class WebServer:
         )
 
     async def _handle_status(self, _request: web.Request) -> web.Response:
+        audio_ok = self.window_manager.get_audio_status() if hasattr(self.window_manager, "get_audio_status") else False
+        stadium_running = (
+            self.window_manager.is_stadium_running()
+            if hasattr(self.window_manager, "is_stadium_running")
+            else bool(self.window_manager.get_window_size())
+        )
         return web.json_response(
             {
                 "midi": self.midi_handler.get_status(),
+                "audio_ok": audio_ok,
+                "stadium_running": stadium_running,
                 "window": self.window_manager.get_window_size(),
                 "remote_clients": self.remote_client_count,
             }
@@ -175,12 +184,27 @@ class WebServer:
             self._stream_active_event.clear()
 
     def _build_state_payload(self) -> dict:
+        window_size = self.window_manager.get_window_size()
+        audio_ok = self.window_manager.get_audio_status() if hasattr(self.window_manager, "get_audio_status") else False
+        stadium_running = (
+            self.window_manager.is_stadium_running()
+            if hasattr(self.window_manager, "is_stadium_running")
+            else bool(window_size)
+        )
         return {
             "type": "state",
             "output_level": self.midi_handler.output_level,
             "midi_connected": self.midi_handler.is_connected,
-            "window": self.window_manager.get_window_size(),
+            "midi_input_ok": self.midi_handler.input_connected,
+            "midi_output_ok": self.midi_handler.output_connected,
+            "audio_ok": audio_ok,
+            "stadium_running": stadium_running,
+            "restarting": self._restarting,
+            "window": window_size,
         }
+
+    async def broadcast_state(self, exclude: Optional[web.WebSocketResponse] = None) -> None:
+        await self._broadcast_state(exclude=exclude)
 
     async def _send_state(self, ws: web.WebSocketResponse) -> None:
         if not ws.closed:
@@ -217,6 +241,8 @@ class WebServer:
                 if msg_type == "set_tab":
                     tab = "remote" if data.get("tab") == "remote" else "live"
                     self._clients[ws] = tab
+                    if tab == "remote" and hasattr(self.window_manager, "activate_stadium"):
+                        self.window_manager.activate_stadium()
                     if tab != "remote" and ws in self._dragging_clients:
                         self._dragging_clients.discard(ws)
                         self.window_manager.release_if_pressed()
@@ -247,9 +273,26 @@ class WebServer:
                     self._dragging_clients.discard(ws)
                     self.window_manager.pointer_up(x, y)
 
+                elif msg_type == "right_click":
+                    x = float(data.get("x", 0.5))
+                    y = float(data.get("y", 0.5))
+                    self._dragging_clients.discard(ws)
+                    self.window_manager.right_click_normalized(x, y)
+
                 elif msg_type == "align_window":
                     self.window_manager.align_stadium_window()
                     await self._send_state(ws)
+
+                elif msg_type == "restart_stadium":
+                    if not self._restarting and hasattr(self.window_manager, "restart_stadium"):
+                        self._restarting = True
+                        await self._broadcast_state()
+                        loop = asyncio.get_running_loop()
+                        try:
+                            await loop.run_in_executor(None, self.window_manager.restart_stadium)
+                        finally:
+                            self._restarting = False
+                            await self._broadcast_state()
         finally:
             if ws in self._dragging_clients:
                 self._dragging_clients.discard(ws)

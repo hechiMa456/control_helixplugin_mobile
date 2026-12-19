@@ -1,28 +1,43 @@
-export function initRemoteTab({ sendPointer, sendAlignWindow }) {
+const MIN_ZOOM = 1.0;
+const MAX_ZOOM = 4.0;
+const POINTER_DOWN_DELAY_MS = 60;
+
+export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, sendRestartStadium }) {
   const stage = document.getElementById("remote-stage");
   const canvas = document.getElementById("remote-canvas");
   const placeholder = document.getElementById("remote-placeholder");
   const ctx = canvas.getContext("2d", { alpha: false });
 
-  const zoomButtons = Array.from(document.querySelectorAll(".zoom-btn"));
-  const modeBtn = document.getElementById("btn-remote-mode");
+  const rightClickBtn = document.getElementById("btn-right-click");
   const alignBtn = document.getElementById("btn-align-window");
+  const restartBtn = document.getElementById("btn-restart-stadium");
 
   let isActive = false;
-  let mode = "control"; // "control" | "pan"
+  let rightClickArmed = false;
   let zoom = 1.0;
   let panX = 0; // CSS px offset from centered image
   let panY = 0;
 
-  let sourceWidth = 875;
-  let sourceHeight = 975;
+  let sourceWidth = 985;
+  let sourceHeight = 1033;
   let latestBitmap = null;
   let decoding = false;
 
-  let activePointerId = null;
-  let lastPanClientX = 0;
-  let lastPanClientY = 0;
+  // Multi-touch state: pointerId -> { clientX, clientY }
+  const activePointers = new Map();
+  let controlPointerId = null;
+  let pendingDownTimer = null;
+  let pendingDownCoords = null; // { nx, ny }
+  let pcDragging = false;
+  let lastSentCoords = { nx: 0.5, ny: 0.5 };
   let lastMoveSentAt = 0;
+
+  // Pinch / 2-finger pan state
+  let inPinchGesture = false;
+  let pinchStartDist = 1;
+  let pinchStartZoom = 1.0;
+  let pinchStartRelX = 0;
+  let pinchStartRelY = 0;
 
   function resizeCanvas() {
     const rect = stage.getBoundingClientRect();
@@ -83,85 +98,214 @@ export function initRemoteTab({ sendPointer, sendAlignWindow }) {
     return { nx, ny };
   }
 
-  function setZoom(nextZoom) {
-    zoom = Number(nextZoom) || 1.0;
-    if (zoom <= 1.0) {
+  function setRightClickArmed(armed) {
+    rightClickArmed = Boolean(armed);
+    if (rightClickBtn) {
+      rightClickBtn.classList.toggle("armed", rightClickArmed);
+      rightClickBtn.textContent = rightClickArmed ? "右クリック待機" : "右クリック";
+    }
+  }
+
+  function cancelPendingDown() {
+    if (pendingDownTimer !== null) {
+      clearTimeout(pendingDownTimer);
+      pendingDownTimer = null;
+    }
+    pendingDownCoords = null;
+  }
+
+  function releasePcIfDragging() {
+    if (pcDragging) {
+      sendPointer("pointer_up", lastSentCoords.nx, lastSentCoords.ny);
+      pcDragging = false;
+    }
+  }
+
+  function beginPinch() {
+    const pts = Array.from(activePointers.values());
+    if (pts.length < 2) return;
+    const [p1, p2] = pts;
+    const rect = canvas.getBoundingClientRect();
+    const stageW = stage.clientWidth || 1;
+    const stageH = stage.clientHeight || 1;
+
+    const midX = (p1.clientX + p2.clientX) / 2 - rect.left;
+    const midY = (p1.clientY + p2.clientY) / 2 - rect.top;
+    pinchStartDist = Math.max(10, Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY));
+    pinchStartZoom = zoom;
+    // Anchor the image point currently under the two-finger midpoint
+    pinchStartRelX = midX - stageW / 2 - panX;
+    pinchStartRelY = midY - stageH / 2 - panY;
+  }
+
+  function updatePinch() {
+    const pts = Array.from(activePointers.values());
+    if (pts.length < 2) return;
+    const [p1, p2] = pts;
+    const rect = canvas.getBoundingClientRect();
+    const stageW = stage.clientWidth || 1;
+    const stageH = stage.clientHeight || 1;
+
+    const curMidX = (p1.clientX + p2.clientX) / 2 - rect.left;
+    const curMidY = (p1.clientY + p2.clientY) / 2 - rect.top;
+    const curDist = Math.max(10, Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY));
+
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pinchStartZoom * (curDist / pinchStartDist)));
+    const ratio = nextZoom / Math.max(0.01, pinchStartZoom);
+
+    zoom = nextZoom;
+    if (zoom <= 1.005) {
+      zoom = 1.0;
       panX = 0;
       panY = 0;
-    }
-    for (const btn of zoomButtons) {
-      btn.classList.toggle("active", Number(btn.dataset.zoom) === zoom);
+    } else {
+      panX = curMidX - stageW / 2 - pinchStartRelX * ratio;
+      panY = curMidY - stageH / 2 - pinchStartRelY * ratio;
     }
     draw();
   }
 
-  for (const btn of zoomButtons) {
-    btn.addEventListener("click", () => setZoom(btn.dataset.zoom));
+  if (rightClickBtn) {
+    rightClickBtn.addEventListener("click", () => {
+      setRightClickArmed(!rightClickArmed);
+    });
   }
-
-  modeBtn.addEventListener("click", () => {
-    mode = mode === "control" ? "pan" : "control";
-    modeBtn.textContent = mode === "control" ? "操作モード" : "移動モード";
-    modeBtn.classList.toggle("control-mode", mode === "control");
-    modeBtn.classList.toggle("pan-mode", mode === "pan");
-  });
 
   alignBtn.addEventListener("click", () => {
     sendAlignWindow();
   });
 
+  if (restartBtn) {
+    restartBtn.addEventListener("click", () => {
+      if (confirm("Helix Stadium Native を再起動しますか？")) {
+        sendRestartStadium();
+      }
+    });
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
     if (!isActive) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    if (activePointerId !== null) return; // Enforce 1-finger interaction only
 
-    activePointerId = e.pointerId;
+    activePointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // ignore
     }
 
-    if (mode === "pan") {
-      lastPanClientX = e.clientX;
-      lastPanClientY = e.clientY;
-    } else {
-      const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
-      sendPointer("pointer_down", nx, ny);
-    }
-  });
-
-  canvas.addEventListener("pointermove", (e) => {
-    if (!isActive || e.pointerId !== activePointerId) return;
-
-    if (mode === "pan") {
-      panX += e.clientX - lastPanClientX;
-      panY += e.clientY - lastPanClientY;
-      lastPanClientX = e.clientX;
-      lastPanClientY = e.clientY;
-      draw();
+    if (activePointers.size >= 2) {
+      // Transition into 2-finger pinch/pan: cancel pending click or active PC drag
+      cancelPendingDown();
+      releasePcIfDragging();
+      setRightClickArmed(false);
+      controlPointerId = null;
+      inPinchGesture = true;
+      beginPinch();
       return;
     }
 
+    // First finger down
+    if (inPinchGesture) return;
+    controlPointerId = e.pointerId;
+
+    if (rightClickArmed) {
+      return;
+    }
+
+    // Delay pointer_down briefly (60ms) so a 2nd finger for pinch cancels the click cleanly
+    const coords = clientToNormalized(e.clientX, e.clientY);
+    cancelPendingDown();
+    pendingDownCoords = coords;
+    lastSentCoords = coords;
+    pendingDownTimer = setTimeout(() => {
+      pendingDownTimer = null;
+      if (inPinchGesture || controlPointerId !== e.pointerId || !pendingDownCoords) {
+        pendingDownCoords = null;
+        return;
+      }
+      const { nx, ny } = pendingDownCoords;
+      pendingDownCoords = null;
+      lastSentCoords = { nx, ny };
+      sendPointer("pointer_down", nx, ny);
+      pcDragging = true;
+    }, POINTER_DOWN_DELAY_MS);
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!isActive || !activePointers.has(e.pointerId)) return;
+    activePointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+
+    if (inPinchGesture) {
+      if (activePointers.size >= 2) {
+        updatePinch();
+      }
+      return;
+    }
+
+    if (e.pointerId !== controlPointerId || rightClickArmed) return;
+
+    const coords = clientToNormalized(e.clientX, e.clientY);
+    if (pendingDownTimer !== null) {
+      // Keep latest coords while still within the 60ms debounce window
+      pendingDownCoords = coords;
+      return;
+    }
+
+    if (!pcDragging) return;
     const now = performance.now();
     if (now - lastMoveSentAt >= 18) {
       lastMoveSentAt = now;
-      const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
-      sendPointer("pointer_move", nx, ny);
+      lastSentCoords = coords;
+      sendPointer("pointer_move", coords.nx, coords.ny);
     }
   });
 
-  function finishPointer(e) {
-    if (e.pointerId !== activePointerId) return;
-    activePointerId = null;
-    if (mode === "control") {
-      const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
-      sendPointer("pointer_up", nx, ny);
+  function handlePointerEnd(e, isCancel) {
+    activePointers.delete(e.pointerId);
+
+    if (inPinchGesture) {
+      if (activePointers.size === 0) {
+        inPinchGesture = false;
+      }
+      return;
+    }
+
+    if (e.pointerId !== controlPointerId) return;
+    controlPointerId = null;
+
+    if (rightClickArmed) {
+      if (isCancel) {
+        setRightClickArmed(false);
+      } else {
+        const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
+        setRightClickArmed(false);
+        sendRightClick(nx, ny);
+      }
+      return;
+    }
+
+    if (pendingDownTimer !== null) {
+      const start = pendingDownCoords || clientToNormalized(e.clientX, e.clientY);
+      cancelPendingDown();
+      if (!isCancel) {
+        // Quick tap completed within 60ms -> send crisp click
+        const end = clientToNormalized(e.clientX, e.clientY);
+        sendPointer("pointer_down", start.nx, start.ny);
+        sendPointer("pointer_up", end.nx, end.ny);
+      }
+      return;
+    }
+
+    if (pcDragging) {
+      const end = clientToNormalized(e.clientX, e.clientY);
+      sendPointer("pointer_up", end.nx, end.ny);
+      pcDragging = false;
     }
   }
 
-  canvas.addEventListener("pointerup", finishPointer);
-  canvas.addEventListener("pointercancel", finishPointer);
+  canvas.addEventListener("pointerup", (e) => handlePointerEnd(e, false));
+  canvas.addEventListener("pointercancel", (e) => handlePointerEnd(e, true));
 
   window.addEventListener("resize", () => {
     if (isActive) resizeCanvas();
@@ -201,10 +345,18 @@ export function initRemoteTab({ sendPointer, sendAlignWindow }) {
 
   function onDeactivate() {
     isActive = false;
-    if (activePointerId !== null && mode === "control") {
-      sendPointer("pointer_up", 0.5, 0.5);
-    }
-    activePointerId = null;
+    activePointers.clear();
+    controlPointerId = null;
+    inPinchGesture = false;
+    cancelPendingDown();
+    setRightClickArmed(false);
+    releasePcIfDragging();
+  }
+
+  function setRestarting(restarting) {
+    if (!restartBtn) return;
+    restartBtn.disabled = Boolean(restarting);
+    restartBtn.textContent = restarting ? "再起動中..." : "再起動";
   }
 
   return {
@@ -212,5 +364,6 @@ export function initRemoteTab({ sendPointer, sendAlignWindow }) {
     setSourceSize,
     onActivate,
     onDeactivate,
+    setRestarting,
   };
 }

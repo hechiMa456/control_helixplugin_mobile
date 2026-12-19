@@ -4,3 +4,4 @@ __pycache__/
 *.tmp
 songs/*.txt
 !songs/01_sample.txt
+logs/

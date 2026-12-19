@@ -28,6 +28,8 @@ INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
@@ -119,12 +121,60 @@ def enable_dpi_awareness() -> None:
         pass
 
 
-def get_work_area() -> Tuple[int, int, int, int]:
-    """Return primary monitor work area (left, top, right, bottom) excluding taskbar."""
+class MONITORINFO(Structure):
+    _fields_ = [
+        ("cbSize", c_ulong),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", c_ulong),
+    ]
+
+
+def get_work_area(hwnd: Optional[int] = None) -> Tuple[int, int, int, int]:
+    """Return work area (left, top, right, bottom) of hwnd's monitor (or primary monitor)."""
+    if hwnd:
+        try:
+            MONITOR_DEFAULTTONEAREST = 2
+            hmon = ctypes.windll.user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = sizeof(MONITORINFO)
+                if ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    r = mi.rcWork
+                    if r.right > r.left and r.bottom > r.top:
+                        return (r.left, r.top, r.right, r.bottom)
+        except Exception:
+            pass
     rect = RECT()
     if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
         return (rect.left, rect.top, rect.right, rect.bottom)
     return (0, 0, 1920, 1040)
+
+
+def compute_resize_target(
+    work_area: Tuple[int, int, int, int],
+    chrome_size: Tuple[int, int],
+    max_portrait: bool = True,
+    target_client_size: Tuple[int, int] = (980, 1080),
+    min_width_target: int = 300,
+) -> Tuple[int, int]:
+    """Compute desired plugin (width, height) inside work_area.
+
+    When max_portrait is True, targets the monitor's maximum usable height and a small
+    width so the plugin clamps itself to its narrowest (most vertical) aspect ratio.
+    """
+    wx, wy, wr, wb = work_area
+    wa_w = max(400, wr - wx)
+    wa_h = max(400, wb - wy)
+    chrome_w = max(0, int(chrome_size[0]))
+    chrome_h = max(0, int(chrome_size[1]))
+
+    max_w = max(400, wa_w - chrome_w - 12)
+    max_h = max(400, wa_h - chrome_h - 8)
+    if max_portrait:
+        return (min(max(100, int(min_width_target)), max_w), max_h)
+    req_w, req_h = target_client_size
+    return (min(int(req_w), max_w), min(int(req_h), max_h))
 
 
 def get_virtual_screen() -> Tuple[int, int, int, int]:
@@ -324,6 +374,27 @@ def is_process_running(exe_name: str) -> bool:
     return False
 
 
+def is_audio_device_present(keyword: str = config.AUDIO_DEVICE_KEYWORD) -> bool:
+    """Return True if an active (Status=OK) Windows AudioEndpoint matches keyword."""
+    safe_kw = str(keyword).replace("'", "''")
+    ps_cmd = (
+        f"if (Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | "
+        f"Where-Object {{ $_.FriendlyName -like '*{safe_kw}*' }}) {{ 'OK' }}"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            creationflags=creationflags,
+        )
+        return "OK" in (res.stdout or "")
+    except Exception:
+        return False
+
+
 def _send_mouse_input(abs_x: int, abs_y: int, flags: int) -> None:
     """Dispatch a single Win32 SendInput mouse event."""
     inp = INPUT(
@@ -347,8 +418,157 @@ class WindowManager:
         self._input_lock = threading.Lock()
         self._is_dragging = False
         self._last_abs_pos: Tuple[int, int] = (0, 0)
+        self._drag_target_rect: Optional[Tuple[int, int, int, int]] = None
+        self._last_target_label: str = ""
         self._tls = threading.local()
         self._tuner_rel_pos: Optional[Tuple[float, float]] = None
+        self._audio_ok_cache: Optional[bool] = None
+        self._audio_checked_at: float = 0.0
+
+    def get_audio_status(self, force_refresh: bool = False, cache_ttl: float = 5.0) -> bool:
+        """Return cached status of the configured audio interface."""
+        now = time.monotonic()
+        if not force_refresh and self._audio_ok_cache is not None and (now - self._audio_checked_at) < cache_ttl:
+            return self._audio_ok_cache
+        ok = is_audio_device_present(config.AUDIO_DEVICE_KEYWORD)
+        self._audio_ok_cache = ok
+        self._audio_checked_at = now
+        return ok
+
+    def is_stadium_running(self) -> bool:
+        return is_process_running(config.STADIUM_EXE_NAME)
+
+    def _get_pids_by_names(self, exe_names: Tuple[str, ...]) -> set[int]:
+        targets = {n.lower() for n in exe_names}
+        pids: set[int] = set()
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                name = proc.info.get("name")
+                if name and name.lower() in targets:
+                    pids.add(proc.info["pid"])
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return pids
+
+    def _get_stadium_pids(self) -> set[int]:
+        return self._get_pids_by_names((config.STADIUM_EXE_NAME,))
+
+    @staticmethod
+    def _union_rects(rects: list[Tuple[int, int, int, int]]) -> Tuple[int, int, int, int]:
+        """Compute union bounding rect in (left, top, width, height) from (l, t, r, b) rects."""
+        left = min(r[0] for r in rects)
+        top = min(r[1] for r in rects)
+        right = max(r[2] for r in rects)
+        bottom = max(r[3] for r in rects)
+        return (left, top, max(1, right - left), max(1, bottom - top))
+
+    def _get_main_target_rect(self, hwnd: Optional[int] = None) -> Optional[Tuple[int, int, int, int]]:
+        """Return (left, top, width, height) of the main SAVIHost window client/frame region."""
+        if hwnd is None:
+            hwnd = self.find_stadium_hwnd()
+        if not hwnd or win32gui.IsIconic(hwnd):
+            return None
+
+        try:
+            if config.CAPTURE_CLIENT_AREA_ONLY:
+                cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
+                cw = cr - cl
+                ch = cb - ct
+                if cw <= 0 or ch <= 0:
+                    return None
+                sx, sy = win32gui.ClientToScreen(hwnd, (0, 0))
+                return (sx, sy, cw, ch)
+
+            wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
+            ww = wr - wl
+            wh = wb - wt
+            if ww <= 0 or wh <= 0:
+                return None
+            return (wl, wt, ww, wh)
+        except Exception:
+            return None
+
+    def _find_target_info(self) -> Optional[Tuple[str, Optional[int], Tuple[int, int, int, int]]]:
+        """Resolve active remote capture/input target: (label, focus_hwnd, (l, t, w, h)).
+
+        Priority:
+        1. External control panel dialogs (e.g., zmuac2audiocp.exe / ZOOM UAC-2 Control Panel)
+        2. SAVIHost modal/auxiliary dialogs (#32770, e.g., Devices -> Wave / MIDI) + popups
+        3. SAVIHost main window unioned with any open popup menus (#32768)
+        4. SAVIHost main window client area
+        """
+        aux_pids = self._get_pids_by_names(config.AUX_DIALOG_EXE_NAMES)
+        stadium_hwnd = self.find_stadium_hwnd()
+        stadium_pids = self._get_stadium_pids()
+
+        aux_rects: list[Tuple[int, int, int, int]] = []
+        aux_hwnd: Optional[int] = None
+        stadium_dialogs: list[Tuple[int, Tuple[int, int, int, int]]] = []
+        stadium_menus: list[Tuple[int, int, int, int]] = []
+        stadium_popups: list[Tuple[int, int, int, int]] = []
+
+        if aux_pids or stadium_pids:
+            def _enum_cb(h: int, _lp: int) -> bool:
+                if not win32gui.IsWindowVisible(h) or win32gui.IsIconic(h):
+                    return True
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(h)
+                    if pid not in aux_pids and pid not in stadium_pids:
+                        return True
+                    cls = win32gui.GetClassName(h) or ""
+                    r = win32gui.GetWindowRect(h)
+                    w, ht = r[2] - r[0], r[3] - r[1]
+                    if w < 16 or ht < 16:
+                        return True
+                    if pid in aux_pids:
+                        if w >= 60 and ht >= 40 and aux_hwnd is None:
+                            nonlocal_aux.append(h)
+                        aux_rects.append(r)
+                    elif pid in stadium_pids and h != stadium_hwnd:
+                        if cls == "#32770" and w >= 60 and ht >= 40:
+                            stadium_dialogs.append((h, r))
+                        elif cls == "#32768":
+                            stadium_menus.append(r)
+                            stadium_popups.append(r)
+                        elif cls in ("ComboLBox", "#32770"):
+                            stadium_popups.append(r)
+                except Exception:
+                    pass
+                return True
+
+            nonlocal_aux: list[int] = []
+            win32gui.EnumWindows(_enum_cb, 0)
+            if nonlocal_aux:
+                aux_hwnd = nonlocal_aux[0]
+
+        if aux_hwnd is not None and aux_rects:
+            rect = self._union_rects(aux_rects)
+            return (f"aux:{win32gui.GetWindowText(aux_hwnd) or 'control_panel'}", aux_hwnd, rect)
+
+        if stadium_dialogs:
+            dlg_hwnd = stadium_dialogs[0][0]
+            rects = [r for (_h, r) in stadium_dialogs] + stadium_popups
+            rect = self._union_rects(rects)
+            return (f"dialog:{win32gui.GetWindowText(dlg_hwnd) or 'dialog'}", dlg_hwnd, rect)
+
+        main_rect = self._get_main_target_rect(stadium_hwnd)
+        if not main_rect:
+            return None
+
+        if stadium_menus:
+            ml, mt, mw, mh = main_rect
+            rect = self._union_rects([(ml, mt, ml + mw, mt + mh)] + stadium_menus)
+            return ("menu", stadium_hwnd, rect)
+
+        return ("main", stadium_hwnd, main_rect)
+
+    def _log_target_change(self, label: str, rect: Tuple[int, int, int, int]) -> None:
+        if label != self._last_target_label:
+            if self._last_target_label:
+                print(f"[Window] target switched: {self._last_target_label} -> {label} ({rect[2]}x{rect[3]})")
+            else:
+                print(f"[Window] target active: {label} ({rect[2]}x{rect[3]})")
+            self._last_target_label = label
 
     def _get_sct(self) -> mss.mss:
         sct = getattr(self._tls, "sct", None)
@@ -375,15 +595,7 @@ class WindowManager:
 
     def find_stadium_hwnd(self) -> Optional[int]:
         """Locate the main visible window handle of Helix Stadium Native (SAVIHost)."""
-        target_exe = config.STADIUM_EXE_NAME.lower()
-        pids = set()
-        for proc in psutil.process_iter(["pid", "name"]):
-            try:
-                name = proc.info.get("name")
-                if name and name.lower() == target_exe:
-                    pids.add(proc.info["pid"])
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+        pids = self._get_stadium_pids()
 
         candidates: list[Tuple[int, int, str]] = []
 
@@ -503,7 +715,7 @@ class WindowManager:
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(0.15)
 
-            wa = get_work_area()
+            wa = get_work_area(hwnd)
             wx, wy, wr, wb = wa
             wa_w = max(400, wr - wx)
             wa_h = max(400, wb - wy)
@@ -530,25 +742,53 @@ class WindowManager:
                 handle = find_resize_handle(img) if img is not None else None
                 if handle is not None:
                     hx, hy, plug_w, plug_h = handle
-                    req_w, req_h = config.WINDOW_TARGET_CLIENT_SIZE
-                    target_w = min(req_w, max(400, wa_w - chrome_w - 12))
-                    target_h = min(req_h, max(400, wa_h - chrome_h - 8))
+                    target_w, target_h = compute_resize_target(
+                        wa,
+                        (chrome_w, chrome_h),
+                        max_portrait=config.WINDOW_MAX_PORTRAIT,
+                        target_client_size=config.WINDOW_TARGET_CLIENT_SIZE,
+                        min_width_target=config.WINDOW_MIN_WIDTH_TARGET,
+                    )
 
                     if abs(plug_w - target_w) > 16 or abs(plug_h - target_h) > 16:
-                        self._activate_stadium()
-                        time.sleep(0.08)
-                        c_sx, c_sy = win32gui.ClientToScreen(hwnd, (0, 0))
-                        start_pt = (c_sx + hx, c_sy + hy)
-                        offset_x = plug_w - hx
-                        offset_y = plug_h - hy
-                        end_pt = (c_sx + target_w - offset_x, c_sy + target_h - offset_y)
-                        self._drag_screen_points(start_pt, end_pt)
-                        time.sleep(0.25)
+                        if not self._activate_stadium():
+                            print("[Window] skipped resize drag because SAVIHost could not be brought to foreground")
+                        else:
+                            time.sleep(0.08)
+                            c_sx, c_sy = win32gui.ClientToScreen(hwnd, (0, 0))
+                            start_pt = (c_sx + hx, c_sy + hy)
+                            offset_x = plug_w - hx
+                            offset_y = plug_h - hy
+                            end_pt = (c_sx + target_w - offset_x, c_sy + target_h - offset_y)
+                            self._drag_screen_points(start_pt, end_pt)
+                            time.sleep(0.25)
+
+                            # Trim excess SAVIHost window margin if plugin stopped at its own min width
+                            img_after = self._capture_client_image(hwnd)
+                            if img_after is not None:
+                                final_w, final_h = detect_plugin_bounds(img_after)
+                                cl2, ct2, cr2, cb2 = win32gui.GetClientRect(hwnd)
+                                cur_cw, cur_ch = cr2 - cl2, cb2 - ct2
+                                if final_w >= 200 and final_h >= 200 and (
+                                    cur_cw - final_w > 4 or cur_ch - final_h > 4
+                                ):
+                                    win32gui.SetWindowPos(
+                                        hwnd,
+                                        win32con.HWND_TOP,
+                                        wx,
+                                        wy,
+                                        final_w + chrome_w,
+                                        final_h + chrome_h,
+                                        win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+                                    )
+                                    time.sleep(0.15)
 
             wl, wt, wr_cur, wb_cur = win32gui.GetWindowRect(hwnd)
             cur_w = max(1, wr_cur - wl)
             cur_h = max(1, wb_cur - wt)
-            x, y = compute_positioned_rect((cur_w, cur_h), config.WINDOW_TARGET_POS, wa)
+            # Anchor target position relative to the window's own monitor work area
+            rel_tx, rel_ty = config.WINDOW_TARGET_POS
+            x, y = compute_positioned_rect((cur_w, cur_h), (wx + rel_tx, wy + rel_ty), wa)
             win32gui.SetWindowPos(
                 hwnd,
                 win32con.HWND_TOP,
@@ -595,29 +835,13 @@ class WindowManager:
         return self.align_stadium_window(hwnd)
 
     def get_target_rect(self) -> Optional[Tuple[int, int, int, int]]:
-        """Return (left, top, width, height) of the target capture/input region in physical screen coords."""
-        hwnd = self.find_stadium_hwnd()
-        if not hwnd or win32gui.IsIconic(hwnd):
+        """Return (left, top, width, height) of the active target (main, menu, dialog, or aux panel)."""
+        info = self._find_target_info()
+        if not info:
             return None
-
-        try:
-            if config.CAPTURE_CLIENT_AREA_ONLY:
-                cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
-                cw = cr - cl
-                ch = cb - ct
-                if cw <= 0 or ch <= 0:
-                    return None
-                sx, sy = win32gui.ClientToScreen(hwnd, (0, 0))
-                return (sx, sy, cw, ch)
-
-            wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
-            ww = wr - wl
-            wh = wb - wt
-            if ww <= 0 or wh <= 0:
-                return None
-            return (wl, wt, ww, wh)
-        except Exception:
-            return None
+        label, _hwnd, rect = info
+        self._log_target_change(label, rect)
+        return rect
 
     def get_window_size(self) -> Optional[dict]:
         """Return current capture rect size for UI aspect ratio synchronization."""
@@ -657,56 +881,159 @@ class WindowManager:
             return None
 
     def capture_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
-        """Capture the target window client area directly (occlusion-safe via PrintWindow, mss fallback)."""
-        hwnd = self.find_stadium_hwnd()
-        if not hwnd or win32gui.IsIconic(hwnd):
+        """Capture the active target region (main window, popup menu, or aux dialog)."""
+        info = self._find_target_info()
+        if not info:
             return None
+        label, hwnd, rect = info
+        self._log_target_change(label, rect)
 
-        rect = self.get_target_rect()
-        if not rect:
-            return None
-
-        if config.CAPTURE_USE_PRINT_WINDOW:
+        if config.CAPTURE_USE_PRINT_WINDOW and label == "main" and hwnd:
             data = self._capture_print_window(hwnd, rect[2], rect[3], quality)
             if data is not None:
                 return data
 
         return self._capture_mss(rect, quality)
 
-    def _activate_stadium(self) -> bool:
-        """Bring SAVIHost window to the foreground if not already active."""
-        hwnd = self.find_stadium_hwnd()
+    def stop_stadium(self, timeout: float = 5.0) -> bool:
+        """Terminate running Helix Stadium Native (SAVIHost) processes."""
+        target_exe = config.STADIUM_EXE_NAME.lower()
+        procs = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                name = proc.info.get("name")
+                if name and name.lower() == target_exe:
+                    proc.terminate()
+                    procs.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        if not procs:
+            self._tuner_rel_pos = None
+            return True
+        _, alive = psutil.wait_procs(procs, timeout=timeout)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+        self._tuner_rel_pos = None
+        print("[SAVIHost] stopped")
+        return True
+
+    def restart_stadium(self, timeout: float = config.STADIUM_WAIT_TIMEOUT) -> bool:
+        """Stop SAVIHost, ensure loopMIDI/audio device readiness, relaunch, and align."""
+        print("[SAVIHost] restarting...")
+        self.stop_stadium()
+        self.start_loopmidi()
+        deadline = time.monotonic() + min(5.0, config.DEVICE_WAIT_TIMEOUT)
+        while time.monotonic() < deadline:
+            if self.get_audio_status(force_refresh=True):
+                break
+            time.sleep(0.5)
+        time.sleep(0.4)
+        return self.start_and_align_stadium(timeout=timeout)
+
+    def _activate_stadium(self, target_hwnd: Optional[int] = None) -> bool:
+        """Bring target window (SAVIHost or active aux dialog) forward without closing popups/dialogs."""
+        hwnd = target_hwnd if target_hwnd is not None else self.find_stadium_hwnd()
         if not hwnd:
             return False
         try:
-            if win32gui.GetForegroundWindow() == hwnd:
+            fg = win32gui.GetForegroundWindow()
+            if fg == hwnd:
                 return True
+            if fg:
+                _, fg_pid = win32process.GetWindowThreadProcessId(fg)
+                _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
+                if fg_pid == target_pid:
+                    # Keep popup menus and modal dialogs (e.g. Devices -> Wave/MIDI) open
+                    return True
+                # Never yank focus away from an open external control panel (e.g., ZOOM UAC-2)
+                if target_hwnd is None and fg_pid in self._get_pids_by_names(config.AUX_DIALOG_EXE_NAMES):
+                    return True
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(0.1)
-            win32gui.SetForegroundWindow(hwnd)
-            return True
-        except Exception:
+
+            # Fast path: direct foreground request
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+
+            # Fallback 1: attach thread input to current foreground thread to satisfy Win32 focus lock
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_hwnd = win32gui.GetForegroundWindow()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            attached = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                win32gui.BringWindowToTop(hwnd)
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                print(f"[Window] AttachThreadInput activate failed: {exc}")
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+
+            # Fallback 2: raise Z-order physically (TOPMOST -> NOTOPMOST) so mss/SendInput hit SAVIHost
+            z_ok = False
+            try:
+                flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+                win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+                win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                z_ok = True
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                print(f"[Window] Z-order raise fallback failed: {exc}")
+
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            if z_ok:
+                print("[Window] warning: focus lock prevented SetForegroundWindow; raised Z-order only")
+                return True
+            print("[Window] warning: SAVIHost did not acquire foreground focus")
             return False
+        except Exception as exc:
+            print(f"[Window] activate error: {exc}")
+            return False
+
+    def activate_stadium(self) -> bool:
+        """Public wrapper to bring SAVIHost forward when entering remote view."""
+        return self._activate_stadium()
 
     def pointer_down(self, nx: float, ny: float) -> bool:
         """Move cursor to normalized position and press left mouse button."""
         with self._input_lock:
-            rect = self.get_target_rect()
-            if not rect:
+            info = self._find_target_info()
+            if not info:
                 return False
-            self._activate_stadium()
+            label, focus_hwnd, rect = info
+            self._log_target_change(label, rect)
+            self._activate_stadium(target_hwnd=focus_hwnd)
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
             self._is_dragging = True
+            self._drag_target_rect = rect
             self._last_abs_pos = (abs_x, abs_y)
             return True
 
     def pointer_move(self, nx: float, ny: float) -> bool:
         """Move cursor during an active drag."""
         with self._input_lock:
-            rect = self.get_target_rect()
+            rect = self._drag_target_rect or self.get_target_rect()
             if not rect:
                 return False
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
@@ -717,7 +1044,7 @@ class WindowManager:
     def pointer_up(self, nx: float, ny: float) -> bool:
         """Move cursor to final normalized position and release left mouse button."""
         with self._input_lock:
-            rect = self.get_target_rect()
+            rect = self._drag_target_rect or self.get_target_rect()
             if rect:
                 abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
                 _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
@@ -725,6 +1052,7 @@ class WindowManager:
                 abs_x, abs_y = self._last_abs_pos
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
             self._is_dragging = False
+            self._drag_target_rect = None
             self._last_abs_pos = (abs_x, abs_y)
             return True
 
@@ -735,6 +1063,7 @@ class WindowManager:
                 abs_x, abs_y = self._last_abs_pos
                 _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
                 self._is_dragging = False
+                self._drag_target_rect = None
 
     def detect_and_cache_tuner_pos(self, hwnd: Optional[int] = None) -> Optional[Tuple[float, float]]:
         """Capture client area after resize/align and cache normalized tuner button coordinates."""
@@ -763,21 +1092,21 @@ class WindowManager:
         print(f"[Window] tuner button detected at ({cx}, {cy}) -> norm=({nx:.4f}, {ny:.4f}) score={score:.3f}")
         return self._tuner_rel_pos
 
-    def click_tuner(self) -> bool:
-        """Click the tuner button using the detected position (or fallback to config)."""
-        pos = self._tuner_rel_pos
-        if pos is None:
-            pos = self.detect_and_cache_tuner_pos()
-        nx, ny = pos if pos is not None else config.TUNER_ICON_REL_POS
-        return self.click_normalized(nx, ny)
-
-    def click_normalized(self, nx: float, ny: float, hold_sec: float = 0.03) -> bool:
-        """Perform a left-click at normalized client-area coordinates."""
+    def click_normalized(self, nx: float, ny: float, hold_sec: float = 0.03, main_only: bool = False) -> bool:
+        """Perform a left-click at normalized target coordinates."""
         with self._input_lock:
-            rect = self.get_target_rect()
+            if main_only:
+                focus_hwnd = self.find_stadium_hwnd()
+                rect = self._get_main_target_rect(focus_hwnd)
+            else:
+                info = self._find_target_info()
+                if not info:
+                    return False
+                label, focus_hwnd, rect = info
+                self._log_target_change(label, rect)
             if not rect:
                 return False
-            self._activate_stadium()
+            self._activate_stadium(target_hwnd=focus_hwnd)
             time.sleep(0.05)
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
@@ -785,5 +1114,34 @@ class WindowManager:
             time.sleep(hold_sec)
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
             self._is_dragging = False
+            self._drag_target_rect = None
+            self._last_abs_pos = (abs_x, abs_y)
+            return True
+
+    def click_tuner(self) -> bool:
+        """Click the tuner button using the detected position (or fallback to config)."""
+        pos = self._tuner_rel_pos
+        if pos is None:
+            pos = self.detect_and_cache_tuner_pos()
+        nx, ny = pos if pos is not None else config.TUNER_ICON_REL_POS
+        return self.click_normalized(nx, ny, main_only=True)
+
+    def right_click_normalized(self, nx: float, ny: float, hold_sec: float = 0.04) -> bool:
+        """Perform a right-click at normalized target coordinates (opens SAVIHost popup menu)."""
+        with self._input_lock:
+            info = self._find_target_info()
+            if not info:
+                return False
+            label, focus_hwnd, rect = info
+            self._log_target_change(label, rect)
+            self._activate_stadium(target_hwnd=focus_hwnd)
+            time.sleep(0.05)
+            abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_RIGHTDOWN)
+            time.sleep(hold_sec)
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_RIGHTUP)
+            self._is_dragging = False
+            self._drag_target_rect = None
             self._last_abs_pos = (abs_x, abs_y)
             return True
