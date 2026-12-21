@@ -6,6 +6,8 @@ export function initRemoteTab({
   sendPointer,
   sendRightClick,
   sendShiftClick = () => {},
+  sendText = () => {},
+  sendKey = () => {},
   sendOpenEffectBrowser = () => {},
   sendAlignWindow,
   sendRestartStadium,
@@ -17,6 +19,8 @@ export function initRemoteTab({
 
   const rightClickBtn = document.getElementById("btn-right-click");
   const shiftClickBtn = document.getElementById("btn-shift-click");
+  const keyboardBtn = document.getElementById("btn-remote-keyboard");
+  const keyboardInput = document.getElementById("remote-keyboard-input");
   const alignBtn = document.getElementById("btn-align-window");
   const restartBtn = document.getElementById("btn-restart-stadium");
   const openBrowserBtn = document.getElementById("btn-open-effect-browser");
@@ -192,6 +196,187 @@ export function initRemoteTab({
     });
   }
 
+  // Real-time ASCII keyboard bridge (sentinel space ensures Backspace works even when empty)
+  const KB_SENTINEL = " ";
+  const KB_SHRINK_THRESHOLD_PX = 100;
+  const KB_RESTORE_TOLERANCE_PX = 60;
+  let kbActive = false;
+  let kbComposing = false;
+  let kbSentState = KB_SENTINEL;
+  let kbClosingByEnter = false;
+  let kbViewportBaseline = 0;
+  let kbOpenWidth = 0;
+  let kbSawShrink = false;
+
+  function getViewportHeight() {
+    return window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  }
+
+  function getViewportWidth() {
+    return window.visualViewport ? window.visualViewport.width : window.innerWidth;
+  }
+
+  function filterAsciiWithSentinel(raw) {
+    let s = String(raw || "");
+    if (s.startsWith(KB_SENTINEL)) {
+      s = s.slice(1);
+    } else if (s.endsWith(KB_SENTINEL)) {
+      s = s.slice(0, -1);
+    }
+    return KB_SENTINEL + s.replace(/[^\x20-\x7E]/g, "");
+  }
+
+  function resetKeyboardSentinel() {
+    if (!keyboardInput) return;
+    keyboardInput.value = KB_SENTINEL;
+    kbSentState = KB_SENTINEL;
+    try {
+      keyboardInput.setSelectionRange(1, 1);
+    } catch {
+      // ignore if browser disallows selection update
+    }
+  }
+
+  function setKeyboardButtonState(active) {
+    kbActive = Boolean(active);
+    if (keyboardBtn) {
+      keyboardBtn.classList.toggle("armed", kbActive);
+      keyboardBtn.setAttribute("aria-pressed", String(kbActive));
+    }
+  }
+
+  function syncKeyboardDiff(rawValue) {
+    // Pure Backspace deletes the sentinel itself -> value becomes ""
+    if (rawValue === "") {
+      if (kbSentState.length > 1) {
+        for (let i = 0; i < kbSentState.length - 1; i++) {
+          sendKey("backspace");
+        }
+      }
+      sendKey("backspace");
+      kbSentState = KB_SENTINEL;
+      return;
+    }
+
+    const next = filterAsciiWithSentinel(rawValue);
+    let prefix = 0;
+    const minLen = Math.min(kbSentState.length, next.length);
+    while (prefix < minLen && kbSentState[prefix] === next[prefix]) {
+      prefix += 1;
+    }
+    const deletions = kbSentState.length - prefix;
+    const insertions = next.slice(prefix);
+
+    for (let i = 0; i < deletions; i++) {
+      sendKey("backspace");
+    }
+    if (insertions) {
+      sendText(insertions);
+    }
+    kbSentState = next;
+  }
+
+  function closeRemoteKeyboard() {
+    kbComposing = false;
+    kbSawShrink = false;
+    setKeyboardButtonState(false);
+    if (keyboardInput) {
+      resetKeyboardSentinel();
+      keyboardInput.blur();
+    }
+  }
+
+  function checkAndroidKeyboardDismissed() {
+    if (!kbActive) return;
+    const curW = getViewportWidth();
+    const curH = getViewportHeight();
+    if (Math.abs(curW - kbOpenWidth) > 40) {
+      kbOpenWidth = curW;
+      kbViewportBaseline = Math.max(curH, kbViewportBaseline);
+      return;
+    }
+    const delta = kbViewportBaseline - curH;
+    if (delta >= KB_SHRINK_THRESHOLD_PX) {
+      kbSawShrink = true;
+    } else if (kbSawShrink && delta <= KB_RESTORE_TOLERANCE_PX) {
+      // Android "hide keyboard" down-arrow restores viewport without firing blur
+      closeRemoteKeyboard();
+    }
+  }
+
+  function onViewportResize() {
+    checkAndroidKeyboardDismissed();
+    if (isActive) {
+      resizeCanvas();
+    }
+  }
+
+  if (keyboardBtn && keyboardInput) {
+    resetKeyboardSentinel();
+    // Prevent focus theft on press so clicking the button while active toggles it closed cleanly
+    keyboardBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    keyboardBtn.addEventListener("click", () => {
+      if (kbActive) {
+        closeRemoteKeyboard();
+      } else {
+        setArmedMode("none");
+        kbClosingByEnter = false;
+        kbViewportBaseline = getViewportHeight();
+        kbOpenWidth = getViewportWidth();
+        kbSawShrink = false;
+        resetKeyboardSentinel();
+        setKeyboardButtonState(true);
+        keyboardInput.focus({ preventScroll: true });
+        try {
+          keyboardInput.setSelectionRange(1, 1);
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    keyboardInput.addEventListener("focus", () => {
+      setKeyboardButtonState(true);
+    });
+
+    keyboardInput.addEventListener("blur", () => {
+      kbComposing = false;
+      kbClosingByEnter = false;
+      kbSawShrink = false;
+      setKeyboardButtonState(false);
+      resetKeyboardSentinel();
+    });
+
+    keyboardInput.addEventListener("compositionstart", () => {
+      kbComposing = true;
+    });
+
+    keyboardInput.addEventListener("compositionend", () => {
+      kbComposing = false;
+      if (kbClosingByEnter) return;
+      syncKeyboardDiff(keyboardInput.value);
+      resetKeyboardSentinel();
+    });
+
+    keyboardInput.addEventListener("input", () => {
+      if (kbClosingByEnter) return;
+      const val = keyboardInput.value;
+      syncKeyboardDiff(val);
+      if (!kbComposing || val === "") {
+        resetKeyboardSentinel();
+      }
+    });
+
+    keyboardInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.keyCode === 13) {
+        e.preventDefault();
+        kbClosingByEnter = true;
+        sendKey("enter");
+        closeRemoteKeyboard();
+      }
+    });
+  }
+
   alignBtn.addEventListener("click", () => {
     sendAlignWindow();
   });
@@ -226,9 +411,15 @@ export function initRemoteTab({
     });
   }
 
+  // Keep soft keyboard open while tapping/dragging/pinching the remote canvas
+  canvas.addEventListener("mousedown", (e) => {
+    if (isActive && e.button === 0) e.preventDefault();
+  });
+
   canvas.addEventListener("pointerdown", (e) => {
     if (!isActive) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
 
     activePointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
     try {
@@ -353,10 +544,6 @@ export function initRemoteTab({
   canvas.addEventListener("pointerup", (e) => handlePointerEnd(e, false));
   canvas.addEventListener("pointercancel", (e) => handlePointerEnd(e, true));
 
-  window.addEventListener("resize", () => {
-    if (isActive) resizeCanvas();
-  });
-
   async function onFrame(blob) {
     if (!isActive || decoding) return;
     decoding = true;
@@ -400,6 +587,7 @@ export function initRemoteTab({
     inPinchGesture = false;
     cancelPendingDown();
     setArmedMode("none");
+    closeRemoteKeyboard();
     releasePcIfDragging();
   }
 
@@ -419,6 +607,7 @@ export function initRemoteTab({
     setSourceSize,
     onActivate,
     onDeactivate,
+    onViewportResize,
     setRestarting,
     setTargetKind,
   };

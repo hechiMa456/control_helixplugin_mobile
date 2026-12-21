@@ -17,7 +17,15 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_BACK = 0x08
+VK_RETURN = 0x0D
 VK_SHIFT = 0x10
+
+NAMED_VIRTUAL_KEYS = {
+    "backspace": VK_BACK,
+    "enter": VK_RETURN,
+}
 
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
@@ -241,3 +249,47 @@ def send_key_input(vk: int, key_up: bool = False) -> None:
         ),
     )
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), sizeof(INPUT))
+
+
+def send_unicode_text(text: str) -> int:
+    """Send printable ASCII characters via KEYEVENTF_UNICODE (layout-independent)."""
+    events: list[INPUT] = []
+    sent = 0
+    for ch in text:
+        code = ord(ch)
+        if not (0x20 <= code <= 0x7E):
+            continue
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0),
+            )
+        )
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(
+                    wVk=0,
+                    wScan=code,
+                    dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time=0,
+                    dwExtraInfo=0,
+                ),
+            )
+        )
+        sent += 1
+    if not events:
+        return 0
+    arr = (INPUT * len(events))(*events)
+    ctypes.windll.user32.SendInput(len(events), arr, sizeof(INPUT))
+    return sent
+
+
+def send_named_key(key: str) -> bool:
+    """Send a supported named virtual key (backspace / enter) as down+up."""
+    vk = NAMED_VIRTUAL_KEYS.get(str(key).lower())
+    if vk is None:
+        return False
+    send_key_input(vk, key_up=False)
+    send_key_input(vk, key_up=True)
+    return True

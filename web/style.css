@@ -613,15 +613,54 @@ html, body {
   margin-left: auto;
 }
 
+.remote-toolbar {
+  gap: 4px;
+  padding: 8px 6px;
+}
+
 .remote-toolbar .mini-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 32px;
-  padding: 0 8px;
+  padding: 0 7px;
   font-size: 12px;
   line-height: 1;
   white-space: nowrap;
+}
+
+.remote-toolbar .keyboard-btn {
+  padding: 0 7px;
+}
+
+@media (max-width: 390px) {
+  .tool-group {
+    gap: 3px;
+  }
+
+  .remote-toolbar .mini-btn {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .remote-toolbar .keyboard-btn {
+    padding: 0 6px;
+  }
+}
+
+.remote-keyboard-input {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  font-size: 16px;
+  pointer-events: none;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .remote-stage {

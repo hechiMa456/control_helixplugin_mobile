@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#0b0d12" />
   <meta name="mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.json" />
@@ -98,6 +98,20 @@
         <div class="tool-group left">
           <button id="btn-right-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップで右クリックを1回送信">右クリック</button>
           <button id="btn-shift-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップでShift+左クリックを1回送信">Shift</button>
+          <button id="btn-remote-keyboard" class="mini-btn keyboard-btn" type="button" aria-pressed="false" aria-label="キーボード入力" title="PCへ文字入力（英数字・記号／Backspace／Enter）">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="5" width="20" height="14" rx="2" />
+              <line x1="6" y1="9" x2="6.01" y2="9" />
+              <line x1="10" y1="9" x2="10.01" y2="9" />
+              <line x1="14" y1="9" x2="14.01" y2="9" />
+              <line x1="18" y1="9" x2="18.01" y2="9" />
+              <line x1="6" y1="13" x2="6.01" y2="13" />
+              <line x1="10" y1="13" x2="10.01" y2="13" />
+              <line x1="14" y1="13" x2="14.01" y2="13" />
+              <line x1="18" y1="13" x2="18.01" y2="13" />
+              <line x1="7" y1="16" x2="17" y2="16" />
+            </svg>
+          </button>
         </div>
         <div class="tool-group right">
           <button id="btn-open-effect-browser" class="mini-btn" type="button" title="エフェクト一覧を開く">一覧を開く</button>
@@ -105,6 +119,20 @@
           <button id="btn-restart-stadium" class="mini-btn danger-outline" type="button" title="Helix Stadium Native を再起動">再起動</button>
         </div>
       </div>
+
+      <input
+        id="remote-keyboard-input"
+        class="remote-keyboard-input"
+        type="text"
+        inputmode="email"
+        lang="en"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+        spellcheck="false"
+        enterkeyhint="done"
+        aria-label="PC文字入力"
+      />
 
       <div id="remote-stage" class="remote-stage">
         <canvas id="remote-canvas"></canvas>

@@ -30,6 +30,7 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
+const appRoot = document.getElementById("app");
 const wsBadge = document.getElementById("ws-badge");
 const midiInBadge = document.getElementById("midi-in-badge");
 const midiOutBadge = document.getElementById("midi-out-badge");
@@ -78,10 +79,30 @@ const remoteTab = initRemoteTab({
   sendPointer: (type, x, y) => sendJson({ type, x, y }),
   sendRightClick: (x, y) => sendJson({ type: "right_click", x, y }),
   sendShiftClick: (x, y) => sendJson({ type: "shift_click", x, y }),
+  sendText: (text) => sendJson({ type: "text_input", text }),
+  sendKey: (key) => sendJson({ type: "key_input", key }),
   sendOpenEffectBrowser: () => sendJson({ type: "open_effect_browser" }),
   sendAlignWindow: () => sendJson({ type: "align_window" }),
   sendRestartStadium: () => sendJson({ type: "restart_stadium" }),
 });
+
+function syncAppViewport() {
+  if (appRoot && window.visualViewport) {
+    const vv = window.visualViewport;
+    appRoot.style.height = `${Math.round(vv.height)}px`;
+    if (vv.offsetTop > 0 || window.scrollY > 0) {
+      window.scrollTo(0, 0);
+    }
+  }
+  remoteTab.onViewportResize();
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncAppViewport);
+  window.visualViewport.addEventListener("scroll", syncAppViewport);
+  syncAppViewport();
+}
+window.addEventListener("resize", syncAppViewport);
 
 function setActiveTab(tab) {
   currentTab = tab === "remote" ? "remote" : "live";

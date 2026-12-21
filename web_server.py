@@ -320,6 +320,16 @@ class WebServer:
                 self._dragging_clients.discard(ws)
                 self.window_manager.shift_click_normalized(*coords)
 
+        elif msg_type == "text_input":
+            text = data.get("text")
+            if isinstance(text, str) and text:
+                self.window_manager.send_text(text[:256])
+
+        elif msg_type == "key_input":
+            key = data.get("key")
+            if isinstance(key, str) and key in ("backspace", "enter"):
+                self.window_manager.send_key(key)
+
         elif msg_type == "open_effect_browser":
             self._dragging_clients.discard(ws)
             await loop.run_in_executor(None, self.window_manager.open_effect_browser)

@@ -27,6 +27,7 @@ from window_ops.win32_input import (
     INPUT_MOUSE,
     KEYBDINPUT,
     KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE,
     MONITORINFO,
     MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN,
@@ -36,6 +37,7 @@ from window_ops.win32_input import (
     MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK,
     MOUSEINPUT,
+    NAMED_VIRTUAL_KEYS,
     POINT,
     PW_CLIENTONLY,
     PW_RENDERFULLCONTENT,
@@ -45,6 +47,8 @@ from window_ops.win32_input import (
     SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN,
     SPI_GETWORKAREA,
+    VK_BACK,
+    VK_RETURN,
     VK_SHIFT,
     _INPUT_UNION,
     compute_positioned_rect,
@@ -55,6 +59,8 @@ from window_ops.win32_input import (
     normalized_to_virtual_desktop,
     send_key_input,
     send_mouse_input,
+    send_named_key,
+    send_unicode_text,
 )
 from window_ops.window_locator import (
     activate_window,
@@ -79,6 +85,16 @@ def _send_mouse_input(abs_x: int, abs_y: int, flags: int) -> None:
 def _send_key_input(vk: int, key_up: bool = False) -> None:
     """Module-level SendInput keyboard hook (kept here for unittest patching compatibility)."""
     send_key_input(vk, key_up=key_up)
+
+
+def _send_unicode_text(text: str) -> int:
+    """Module-level Unicode text SendInput hook."""
+    return send_unicode_text(text)
+
+
+def _send_named_key(key: str) -> bool:
+    """Module-level named key SendInput hook."""
+    return send_named_key(key)
 
 
 class WindowManager:
@@ -622,6 +638,18 @@ class WindowManager:
                 self._is_dragging = False
                 self._drag_target_rect = None
 
+    def send_text(self, text: str) -> int:
+        """Send printable ASCII text to the currently focused PC input without stealing focus."""
+        if not text:
+            return 0
+        with self._input_lock:
+            return _send_unicode_text(text)
+
+    def send_key(self, key: str) -> bool:
+        """Send a supported named key (backspace/enter) to the currently focused PC window."""
+        with self._input_lock:
+            return _send_named_key(key)
+
     def detect_and_cache_tuner_pos(self, hwnd: Optional[int] = None) -> Optional[Tuple[float, float]]:
         """Capture client area after resize/align and cache normalized tuner button coordinates."""
         if hwnd is None:
@@ -875,6 +903,7 @@ __all__ = [
     "INPUT_MOUSE",
     "KEYBDINPUT",
     "KEYEVENTF_KEYUP",
+    "KEYEVENTF_UNICODE",
     "MONITORINFO",
     "MOUSEEVENTF_ABSOLUTE",
     "MOUSEEVENTF_LEFTDOWN",
@@ -884,6 +913,7 @@ __all__ = [
     "MOUSEEVENTF_RIGHTUP",
     "MOUSEEVENTF_VIRTUALDESK",
     "MOUSEINPUT",
+    "NAMED_VIRTUAL_KEYS",
     "POINT",
     "PW_CLIENTONLY",
     "PW_RENDERFULLCONTENT",
@@ -893,11 +923,15 @@ __all__ = [
     "SM_XVIRTUALSCREEN",
     "SM_YVIRTUALSCREEN",
     "SPI_GETWORKAREA",
+    "VK_BACK",
+    "VK_RETURN",
     "VK_SHIFT",
     "WindowManager",
     "_INPUT_UNION",
     "_send_key_input",
     "_send_mouse_input",
+    "_send_named_key",
+    "_send_unicode_text",
     "compute_positioned_rect",
     "compute_resize_target",
     "detect_plugin_bounds",

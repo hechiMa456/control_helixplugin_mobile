@@ -147,6 +147,60 @@ class TestWindowOps(unittest.TestCase):
         self.assertFalse(wm.is_tuner_open())
         self.assertEqual(notified, [False])
 
+    def test_send_unicode_text_filters_to_printable_ascii(self) -> None:
+        from window_ops import win32_input
+
+        captured = []
+
+        def fake_send_input(count, arr, _size):
+            for i in range(count):
+                ki = arr[i].ki
+                captured.append((ki.wVk, ki.wScan, ki.dwFlags))
+            return count
+
+        with patch("window_ops.win32_input.ctypes.windll.user32.SendInput", side_effect=fake_send_input):
+            sent = win32_input.send_unicode_text("Ab! あ\n")
+
+        self.assertEqual(sent, 4)  # 'A', 'b', '!', ' '
+        expected_codes = [ord("A"), ord("b"), ord("!"), ord(" ")]
+        for idx, code in enumerate(expected_codes):
+            self.assertEqual(captured[idx * 2], (0, code, win32_input.KEYEVENTF_UNICODE))
+            self.assertEqual(
+                captured[idx * 2 + 1],
+                (0, code, win32_input.KEYEVENTF_UNICODE | win32_input.KEYEVENTF_KEYUP),
+            )
+
+    def test_send_named_key_and_window_manager_no_focus_steal(self) -> None:
+        from window_ops import win32_input
+
+        key_events = []
+        with patch("window_ops.win32_input.send_key_input", side_effect=lambda vk, key_up=False: key_events.append((vk, key_up))):
+            self.assertTrue(win32_input.send_named_key("backspace"))
+            self.assertTrue(win32_input.send_named_key("enter"))
+            self.assertFalse(win32_input.send_named_key("unknown"))
+
+        self.assertEqual(
+            key_events,
+            [
+                (win32_input.VK_BACK, False),
+                (win32_input.VK_BACK, True),
+                (win32_input.VK_RETURN, False),
+                (win32_input.VK_RETURN, True),
+            ],
+        )
+
+        wm = WindowManager()
+        with (
+            patch.object(wm, "_activate_stadium") as mock_activate,
+            patch("window_manager._send_unicode_text", return_value=2) as mock_txt,
+            patch("window_manager._send_named_key", return_value=True) as mock_key,
+        ):
+            self.assertEqual(wm.send_text("Hi"), 2)
+            self.assertTrue(wm.send_key("enter"))
+            mock_txt.assert_called_once_with("Hi")
+            mock_key.assert_called_once_with("enter")
+            mock_activate.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

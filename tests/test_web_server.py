@@ -25,6 +25,8 @@ class FakeWindowManager:
         self.aligned = False
         self.activated = False
         self.restarted = False
+        self.text_inputs = []
+        self.key_inputs = []
 
     def get_window_size(self):
         return {"width": 875, "height": 975}
@@ -96,6 +98,14 @@ class FakeWindowManager:
 
     def align_stadium_window(self):
         self.aligned = True
+        return True
+
+    def send_text(self, text):
+        self.text_inputs.append(text)
+        return len(text)
+
+    def send_key(self, key):
+        self.key_inputs.append(key)
         return True
 
 
@@ -260,6 +270,20 @@ class TestWebServer(AioHTTPTestCase):
                     break
             self.assertTrue(got_frame)
             self.assertGreaterEqual(attempts["count"], 2)
+
+    async def test_ws_text_and_key_input_messages(self) -> None:
+        async with self.client.ws_connect("/ws") as ws:
+            await ws.receive_json()
+            await ws.send_json({"type": "text_input", "text": "Preset_01"})
+            await ws.send_json({"type": "key_input", "key": "backspace"})
+            await ws.send_json({"type": "key_input", "key": "enter"})
+            await ws.send_json({"type": "key_input", "key": "escape"})  # unsupported -> ignored
+            await ws.send_json({"type": "text_input", "text": 123})  # non-string -> ignored
+            await ws.send_json({"type": "set_tab", "tab": "live"})
+            await ws.receive_json()
+
+        self.assertEqual(self.fake_wm.text_inputs, ["Preset_01"])
+        self.assertEqual(self.fake_wm.key_inputs, ["backspace", "enter"])
 
 
 if __name__ == "__main__":
