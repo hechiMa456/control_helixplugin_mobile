@@ -53,10 +53,15 @@ function sendJson(payload) {
   }
 }
 
-const liveTab = initLiveTab();
+const liveTab = initLiveTab({
+  sendToggleTuner: () => sendJson({ type: "toggle_tuner" }),
+  sendTunerPointer: (type, x, y) => sendJson({ type, x, y, target: "tuner" }),
+});
 const remoteTab = initRemoteTab({
   sendPointer: (type, x, y) => sendJson({ type, x, y }),
   sendRightClick: (x, y) => sendJson({ type: "right_click", x, y }),
+  sendShiftClick: (x, y) => sendJson({ type: "shift_click", x, y }),
+  sendOpenEffectBrowser: () => sendJson({ type: "open_effect_browser" }),
   sendAlignWindow: () => sendJson({ type: "align_window" }),
   sendRestartStadium: () => sendJson({ type: "restart_stadium" }),
 });
@@ -75,6 +80,7 @@ function setActiveTab(tab) {
 
   if (isRemote) {
     liveTab.stopAutoScroll();
+    liveTab.setTunerOpen(false);
     remoteTab.onActivate();
   } else {
     remoteTab.onDeactivate();
@@ -151,6 +157,15 @@ function connectWebSocket() {
           setBadge(midiOutBadge, outOk);
           setBadge(audioBadge, data.audio_ok);
           remoteTab.setRestarting(Boolean(data.restarting));
+          if (typeof data.remote_target === "string") {
+            remoteTab.setTargetKind(data.remote_target);
+          }
+          if (data.tuner_size) {
+            liveTab.setTunerSize(data.tuner_size.width, data.tuner_size.height);
+          }
+          if (typeof data.tuner_open === "boolean") {
+            liveTab.setTunerOpen(currentTab === "live" && data.tuner_open);
+          }
           if (!isSliderDragging && typeof data.output_level === "number") {
             outputSlider.value = String(data.output_level);
             outputValueLabel.textContent = String(data.output_level);
@@ -165,8 +180,12 @@ function connectWebSocket() {
       return;
     }
 
-    if (currentTab === "remote" && event.data instanceof Blob) {
-      remoteTab.onFrame(event.data);
+    if (event.data instanceof Blob) {
+      if (currentTab === "remote") {
+        remoteTab.onFrame(event.data);
+      } else if (currentTab === "live" && liveTab.isTunerOpen()) {
+        liveTab.onTunerFrame(event.data);
+      }
     }
   };
 
@@ -176,6 +195,7 @@ function connectWebSocket() {
     setBadge(midiOutBadge, false);
     setBadge(audioBadge, false);
     remoteTab.setRestarting(false);
+    liveTab.setTunerOpen(false);
     setTimeout(connectWebSocket, 1200);
   };
 

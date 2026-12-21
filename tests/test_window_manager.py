@@ -11,11 +11,18 @@ from PIL import Image, ImageDraw
 import config
 from window_manager import (
     INPUT,
+    KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP,
+    VK_SHIFT,
     WindowManager,
     compute_positioned_rect,
     compute_resize_target,
+    detect_tuner_popover,
+    find_left_edge_reveal_bar,
     find_resize_handle,
     find_tuner_button,
     normalized_to_virtual_desktop,
@@ -162,6 +169,189 @@ class TestWindowManager(unittest.TestCase):
         ):
             self.assertTrue(wm.activate_stadium())
             mock_fg.assert_not_called()
+
+    def test_detect_tuner_popover_open_and_closed(self) -> None:
+        img = Image.new("RGB", (987, 1033), (25, 25, 25))
+        draw = ImageDraw.Draw(img)
+        # Closed image returns None
+        self.assertIsNone(detect_tuner_popover(img, icon_rel_pos=(0.816, 0.028)))
+
+        # Draw popover border matching Helix Stadium Native style (102 gray border, 15 dark interior)
+        draw.rectangle([347, 58, 984, 456], fill=(15, 15, 15), outline=(102, 102, 102), width=1)
+        # Small black drop shadow outside
+        draw.line([(347, 457), (984, 457)], fill=(0, 0, 0))
+        draw.line([(346, 58), (346, 456)], fill=(0, 0, 0))
+
+        rect = detect_tuner_popover(img, icon_rel_pos=(0.816, 0.028))
+        self.assertIsNotNone(rect)
+        l, t, w, h = rect
+        # inset=2 strictly inside border (347, 58, 984, 456)
+        self.assertAlmostEqual(l, 349, delta=2)
+        self.assertAlmostEqual(t, 60, delta=2)
+        self.assertAlmostEqual(w, 634, delta=4)
+        self.assertAlmostEqual(h, 395, delta=4)
+
+    def test_shift_click_normalized_sends_shift_around_left_click(self) -> None:
+        wm = WindowManager()
+        events = []
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 1000, 1000))),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch("window_manager._send_key_input", side_effect=lambda vk, key_up=False: events.append(("key", vk, key_up))),
+            patch("window_manager._send_mouse_input", side_effect=lambda _x, _y, flags: events.append(("mouse", flags))),
+        ):
+            self.assertTrue(wm.shift_click_normalized(0.5, 0.5, hold_sec=0.0))
+        self.assertEqual(events[0], ("key", VK_SHIFT, False))
+        mouse_flags = [e[1] for e in events if e[0] == "mouse"]
+        self.assertIn(MOUSEEVENTF_LEFTDOWN, mouse_flags)
+        self.assertIn(MOUSEEVENTF_LEFTUP, mouse_flags)
+        self.assertEqual(events[-1], ("key", VK_SHIFT, True))
+
+    def test_toggle_tuner_updates_state_and_notifies(self) -> None:
+        wm = WindowManager()
+        notified = []
+        wm.set_tuner_state_callback(lambda: notified.append(wm.is_tuner_open()))
+
+        closed_img = Image.new("RGB", (987, 1033), (25, 25, 25))
+        open_img = closed_img.copy()
+        draw = ImageDraw.Draw(open_img)
+        draw.rectangle([347, 58, 984, 456], fill=(15, 15, 15), outline=(102, 102, 102), width=1)
+        draw.line([(347, 457), (984, 457)], fill=(0, 0, 0))
+        draw.line([(346, 58), (346, 456)], fill=(0, 0, 0))
+
+        with (
+            patch.object(wm, "find_stadium_hwnd", return_value=100),
+            patch.object(wm, "is_aligned", return_value=True),
+            patch.object(wm, "align_stadium_window") as mock_align,
+            patch.object(wm, "_get_main_target_rect", return_value=(10, 20, 987, 1033)),
+            patch.object(wm, "click_tuner", return_value=True),
+            patch.object(wm, "_capture_mss_pil", side_effect=[closed_img, open_img]),
+        ):
+            wm._tuner_rel_pos = (0.816, 0.028)
+            self.assertTrue(wm.toggle_tuner())
+            mock_align.assert_not_called()
+            self.assertTrue(wm.is_tuner_open())
+            self.assertEqual(notified, [True])
+            self.assertIsNotNone(wm._tuner_rect)
+            self.assertGreaterEqual(wm._tuner_rect[0], 10)
+
+    def test_toggle_tuner_aligns_when_not_aligned(self) -> None:
+        wm = WindowManager()
+        closed_img = Image.new("RGB", (987, 1033), (25, 25, 25))
+        open_img = closed_img.copy()
+        draw = ImageDraw.Draw(open_img)
+        draw.rectangle([347, 58, 984, 456], fill=(15, 15, 15), outline=(102, 102, 102), width=1)
+        draw.line([(347, 457), (984, 457)], fill=(0, 0, 0))
+        draw.line([(346, 58), (346, 456)], fill=(0, 0, 0))
+
+        call_order = []
+
+        def _fake_align(hwnd=None):
+            call_order.append(("align", hwnd))
+            wm._is_aligned = True
+            wm._aligned_hwnd = 100
+            wm._aligned_client_size = (987, 1033)
+            return True
+
+        def _fake_click():
+            call_order.append(("click",))
+            return True
+
+        with (
+            patch.object(wm, "find_stadium_hwnd", return_value=100),
+            patch.object(wm, "align_stadium_window", side_effect=_fake_align) as mock_align,
+            patch.object(wm, "_get_main_target_rect", return_value=(0, 0, 987, 1033)),
+            patch.object(wm, "click_tuner", side_effect=_fake_click),
+            patch.object(wm, "_capture_mss_pil", side_effect=[closed_img, open_img]),
+        ):
+            wm._tuner_rel_pos = (0.816, 0.028)
+            self.assertFalse(wm.is_aligned(100))
+            self.assertTrue(wm.toggle_tuner())
+            mock_align.assert_called_once_with(100)
+            self.assertEqual(call_order, [("align", 100), ("click",)])
+
+    def test_is_aligned_invalidates_on_resize_or_hwnd_change(self) -> None:
+        wm = WindowManager()
+        wm._is_aligned = True
+        wm._aligned_hwnd = 100
+        wm._aligned_client_size = (985, 1033)
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.win32gui.GetClientRect", return_value=(0, 0, 985, 1033)),
+        ):
+            self.assertTrue(wm.is_aligned(100))
+
+        # Client size changed manually -> invalidates flag
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.win32gui.GetClientRect", return_value=(0, 0, 1100, 1033)),
+        ):
+            self.assertFalse(wm.is_aligned(100))
+            self.assertFalse(wm._is_aligned)
+
+        # Window handle changed (e.g., restarted externally) -> invalidates flag
+        wm._is_aligned = True
+        wm._aligned_hwnd = 100
+        wm._aligned_client_size = (985, 1033)
+        self.assertFalse(wm.is_aligned(200))
+        self.assertFalse(wm._is_aligned)
+
+    def test_find_left_edge_reveal_bar(self) -> None:
+        dark = Image.new("RGB", (28, 1000), (15, 15, 15))
+        self.assertIsNone(find_left_edge_reveal_bar(dark))
+
+        with_bar = dark.copy()
+        draw = ImageDraw.Draw(with_bar)
+        draw.line([(4, 420), (4, 980)], fill=(255, 255, 255), width=1)
+        bar = find_left_edge_reveal_bar(with_bar)
+        self.assertIsNotNone(bar)
+        self.assertEqual(bar[0], 4)
+        self.assertGreaterEqual(bar[1], 450)
+        self.assertLessEqual(bar[1], 960)
+
+    def test_open_effect_browser_hovers_and_clicks_bar(self) -> None:
+        wm = WindowManager()
+        dark = Image.new("RGB", (28, 1000), (15, 15, 15))
+        with_bar = dark.copy()
+        ImageDraw.Draw(with_bar).line([(5, 420), (5, 980)], fill=(255, 255, 255), width=1)
+        events = []
+
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 985, 1000))),
+            patch.object(wm, "_get_main_target_rect", return_value=(0, 0, 985, 1000)),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_capture_mss_pil", side_effect=[dark, dark, with_bar]),
+            patch("window_manager._send_mouse_input", side_effect=lambda x, y, flags: events.append((x, y, flags))),
+            patch("window_manager.time.sleep"),
+        ):
+            self.assertTrue(wm.open_effect_browser(hover_offsets=(2, 5)))
+        flags = [e[2] for e in events]
+        self.assertIn(MOUSEEVENTF_MOVE, flags)
+        self.assertIn(MOUSEEVENTF_LEFTDOWN, flags)
+        self.assertIn(MOUSEEVENTF_LEFTUP, flags)
+
+    def test_open_effect_browser_skips_when_aux_or_no_bar(self) -> None:
+        wm = WindowManager()
+        with (
+            patch.object(wm, "_find_target_info", return_value=("aux:ZOOM UAC-2 Control Panel", 200, (0, 0, 500, 260))),
+            patch("window_manager._send_mouse_input") as mock_send,
+        ):
+            self.assertFalse(wm.open_effect_browser())
+            mock_send.assert_not_called()
+
+        dark = Image.new("RGB", (28, 1000), (15, 15, 15))
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 985, 1000))),
+            patch.object(wm, "_get_main_target_rect", return_value=(0, 0, 985, 1000)),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_capture_mss_pil", return_value=dark),
+            patch("window_manager._send_mouse_input") as mock_send,
+            patch("window_manager.time.sleep"),
+        ):
+            self.assertFalse(wm.open_effect_browser(hover_offsets=(2, 5)))
+            flags = [call.args[2] for call in mock_send.call_args_list]
+            self.assertNotIn(MOUSEEVENTF_LEFTDOWN, flags)
 
 
 if __name__ == "__main__":

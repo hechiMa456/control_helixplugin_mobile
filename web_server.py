@@ -38,6 +38,7 @@ class WebServer:
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._restarting = False
+        self._last_remote_target = ""
 
         self.app = self._build_app()
 
@@ -177,8 +178,28 @@ class WebServer:
     def remote_client_count(self) -> int:
         return sum(1 for tab in self._clients.values() if tab == "remote")
 
+    @property
+    def live_client_count(self) -> int:
+        return sum(1 for tab in self._clients.values() if tab == "live")
+
+    def _is_tuner_open(self) -> bool:
+        return bool(
+            hasattr(self.window_manager, "is_tuner_open")
+            and self.window_manager.is_tuner_open()
+        )
+
+    def _get_tuner_rect_size(self) -> Optional[dict]:
+        if hasattr(self.window_manager, "get_tuner_rect_size"):
+            return self.window_manager.get_tuner_rect_size()
+        return None
+
+    def _get_remote_target_kind(self) -> str:
+        if hasattr(self.window_manager, "get_remote_target_kind"):
+            return self.window_manager.get_remote_target_kind() or "main"
+        return "main"
+
     def _update_stream_state(self) -> None:
-        if self.remote_client_count > 0:
+        if self.remote_client_count > 0 or (self.live_client_count > 0 and self._is_tuner_open()):
             self._stream_active_event.set()
         else:
             self._stream_active_event.clear()
@@ -200,10 +221,14 @@ class WebServer:
             "audio_ok": audio_ok,
             "stadium_running": stadium_running,
             "restarting": self._restarting,
+            "tuner_open": self._is_tuner_open(),
+            "tuner_size": self._get_tuner_rect_size(),
+            "remote_target": self._get_remote_target_kind(),
             "window": window_size,
         }
 
     async def broadcast_state(self, exclude: Optional[web.WebSocketResponse] = None) -> None:
+        self._update_stream_state()
         await self._broadcast_state(exclude=exclude)
 
     async def _send_state(self, ws: web.WebSocketResponse) -> None:
@@ -239,10 +264,14 @@ class WebServer:
 
                 msg_type = data.get("type")
                 if msg_type == "set_tab":
+                    prev_tab = self._clients.get(ws)
                     tab = "remote" if data.get("tab") == "remote" else "live"
                     self._clients[ws] = tab
                     if tab == "remote" and hasattr(self.window_manager, "activate_stadium"):
                         self.window_manager.activate_stadium()
+                    if tab == "live" and prev_tab == "remote" and hasattr(self.window_manager, "refresh_tuner_state"):
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, self.window_manager.refresh_tuner_state)
                     if tab != "remote" and ws in self._dragging_clients:
                         self._dragging_clients.discard(ws)
                         self.window_manager.release_if_pressed()
@@ -258,8 +287,12 @@ class WebServer:
                 elif msg_type == "pointer_down":
                     x = float(data.get("x", 0.5))
                     y = float(data.get("y", 0.5))
+                    target = "tuner" if data.get("target") == "tuner" else "remote"
                     self._dragging_clients.add(ws)
-                    self.window_manager.pointer_down(x, y)
+                    if target == "tuner":
+                        self.window_manager.pointer_down(x, y, target="tuner")
+                    else:
+                        self.window_manager.pointer_down(x, y)
 
                 elif msg_type == "pointer_move":
                     if ws in self._dragging_clients:
@@ -278,6 +311,26 @@ class WebServer:
                     y = float(data.get("y", 0.5))
                     self._dragging_clients.discard(ws)
                     self.window_manager.right_click_normalized(x, y)
+
+                elif msg_type == "shift_click":
+                    x = float(data.get("x", 0.5))
+                    y = float(data.get("y", 0.5))
+                    self._dragging_clients.discard(ws)
+                    if hasattr(self.window_manager, "shift_click_normalized"):
+                        self.window_manager.shift_click_normalized(x, y)
+
+                elif msg_type == "open_effect_browser":
+                    self._dragging_clients.discard(ws)
+                    if hasattr(self.window_manager, "open_effect_browser"):
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, self.window_manager.open_effect_browser)
+
+                elif msg_type == "toggle_tuner":
+                    if hasattr(self.window_manager, "toggle_tuner"):
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(None, self.window_manager.toggle_tuner)
+                    self._update_stream_state()
+                    await self._broadcast_state()
 
                 elif msg_type == "align_window":
                     self.window_manager.align_stadium_window()
@@ -303,39 +356,58 @@ class WebServer:
         return ws
 
     async def _stream_loop(self) -> None:
-        """Capture and stream JPEG frames only while at least one client is on the remote tab."""
+        """Capture and stream JPEG frames for remote tab clients and live tuner overlays."""
         loop = asyncio.get_running_loop()
         interval = 1.0 / max(1, config.STREAM_FPS)
         in_flight: Set[web.WebSocketResponse] = set()
+
+        async def _send_one(client: web.WebSocketResponse, payload: bytes) -> None:
+            try:
+                await asyncio.wait_for(client.send_bytes(payload), timeout=0.5)
+            except Exception:
+                pass
+            finally:
+                in_flight.discard(client)
 
         while True:
             await self._stream_active_event.wait()
             t0 = time.monotonic()
 
-            targets = [ws for ws, tab in list(self._clients.items()) if tab == "remote" and not ws.closed]
-            if not targets:
+            remote_targets = [ws for ws, tab in list(self._clients.items()) if tab == "remote" and not ws.closed]
+            tuner_targets = (
+                [ws for ws, tab in list(self._clients.items()) if tab == "live" and not ws.closed]
+                if self._is_tuner_open() and hasattr(self.window_manager, "capture_tuner_jpeg")
+                else []
+            )
+            if not remote_targets and not tuner_targets:
                 self._stream_active_event.clear()
                 continue
 
-            jpeg_bytes = await loop.run_in_executor(None, self.window_manager.capture_jpeg)
-            if jpeg_bytes:
-                send_coros = []
-                for ws in targets:
-                    if ws in in_flight:
-                        continue
-                    in_flight.add(ws)
+            send_coros = []
+            if remote_targets:
+                jpeg_bytes = await loop.run_in_executor(None, self.window_manager.capture_jpeg)
+                target_kind = self._get_remote_target_kind()
+                if target_kind != self._last_remote_target:
+                    self._last_remote_target = target_kind
+                    await self._broadcast_state()
+                if jpeg_bytes:
+                    for ws in remote_targets:
+                        if ws in in_flight:
+                            continue
+                        in_flight.add(ws)
+                        send_coros.append(_send_one(ws, jpeg_bytes))
 
-                    async def _send_one(client: web.WebSocketResponse, payload: bytes) -> None:
-                        try:
-                            await asyncio.wait_for(client.send_bytes(payload), timeout=0.5)
-                        except Exception:
-                            pass
-                        finally:
-                            in_flight.discard(client)
+            if tuner_targets:
+                tuner_bytes = await loop.run_in_executor(None, self.window_manager.capture_tuner_jpeg)
+                if tuner_bytes:
+                    for ws in tuner_targets:
+                        if ws in in_flight:
+                            continue
+                        in_flight.add(ws)
+                        send_coros.append(_send_one(ws, tuner_bytes))
 
-                    send_coros.append(_send_one(ws, jpeg_bytes))
-                if send_coros:
-                    await asyncio.gather(*send_coros)
+            if send_coros:
+                await asyncio.gather(*send_coros)
 
             elapsed = time.monotonic() - t0
             sleep_for = max(0.005, interval - elapsed)

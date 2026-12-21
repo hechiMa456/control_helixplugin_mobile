@@ -7,13 +7,13 @@ import re
 import time
 from typing import Dict, List, Optional
 
-DEFAULT_SCROLL_SPEED = 35.0
+DEFAULT_SCROLL_SPEED = 10.0
 MIN_SCROLL_SPEED = 5.0
-MAX_SCROLL_SPEED = 200.0
+MAX_SCROLL_SPEED = 20.0
 
 SAMPLE_SONG_CONTENT = """@title: サンプル曲 (Tap to Scroll)
 @artist: Demo
-@speed: 35
+@speed: 10
 
 # [Am] 形式（インライン）
 [Am]静かな夜に [G]響く[C]メロディ

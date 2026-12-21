@@ -25,6 +25,7 @@ import config
 
 # Win32 SendInput constants and structures
 INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -32,6 +33,8 @@ MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+KEYEVENTF_KEYUP = 0x0002
+VK_SHIFT = 0x10
 
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
@@ -322,6 +325,149 @@ def find_tuner_button(
     return (best_center[0], best_center[1], best_score)
 
 
+def detect_tuner_popover(
+    img: Image.Image,
+    icon_rel_pos: Optional[Tuple[float, float]] = None,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Detect the open Helix Stadium Native tuner popover rect (left, top, width, height).
+
+    Looks for the popover's uniform crisp gray horizontal/vertical borders directly below
+    the tuning-fork icon. Returns None when the tuner popover is closed.
+    """
+    arr = np.asarray(img.convert("L"), dtype=np.float32)
+    h, w = arr.shape
+    if w < 300 or h < 250:
+        return None
+
+    rel_x, rel_y = icon_rel_pos if icon_rel_pos is not None else config.TUNER_ICON_REL_POS
+    icon_x = int(round(max(0.0, min(1.0, rel_x)) * (w - 1)))
+    icon_y = int(round(max(0.0, min(1.0, rel_y)) * (h - 1)))
+
+    # Horizontal span left of the upward triangle notch pointing at the tuning-fork icon
+    hx1 = max(20, min(w - 20, icon_x - 50))
+    hx0 = max(10, min(hx1 - 80, icon_x - 320))
+    if hx1 - hx0 < 80:
+        return None
+
+    top_min = max(10, icon_y + 12)
+    top_max = min(h - 150, icon_y + max(90, int(0.10 * h)))
+    top_y: Optional[int] = None
+    best_top_contrast = -1.0
+    for y in range(top_min, top_max + 1):
+        seg = arr[y, hx0:hx1]
+        med = float(np.median(seg))
+        if not (65.0 <= med <= 150.0):
+            continue
+        if float((np.abs(seg - med) <= 12.0).mean()) < 0.85:
+            continue
+        above = float(np.median(arr[max(0, y - 2), hx0:hx1]))
+        below = float(np.median(arr[min(h - 1, y + 2), hx0:hx1]))
+        if below <= 50.0 and (med - below) >= 40.0 and (med - above) >= 25.0:
+            contrast = (med - below) + (med - above)
+            if contrast > best_top_contrast:
+                best_top_contrast = contrast
+                top_y = y
+
+    if top_y is None:
+        return None
+
+    bot_min = top_y + 140
+    bot_max = min(h - 2, top_y + int(h * 0.75))
+    bottom_y: Optional[int] = None
+    best_bot_contrast = -1.0
+    for y in range(bot_min, bot_max + 1):
+        seg = arr[y, hx0:hx1]
+        med = float(np.median(seg))
+        if not (65.0 <= med <= 150.0):
+            continue
+        if float((np.abs(seg - med) <= 12.0).mean()) < 0.85:
+            continue
+        above = float(np.median(arr[max(0, y - 2), hx0:hx1]))
+        below = float(np.median(arr[min(h - 1, y + 2), hx0:hx1]))
+        if above <= 50.0 and (med - above) >= 40.0 and (med - below) >= 25.0:
+            contrast = (med - above) + (med - below)
+            if contrast > best_bot_contrast:
+                best_bot_contrast = contrast
+                bottom_y = y
+
+    if bottom_y is None:
+        return None
+
+    vy0 = min(h - 2, top_y + 20)
+    vy1 = max(vy0 + 20, bottom_y - 20)
+    if vy1 - vy0 < 40:
+        return None
+
+    left_x: Optional[int] = None
+    for x in range(max(0, hx0), -1, -1):
+        col = arr[vy0:vy1, x]
+        med = float(np.median(col))
+        if not (65.0 <= med <= 150.0):
+            continue
+        if float((np.abs(col - med) <= 12.0).mean()) < 0.80:
+            continue
+        right_v = float(np.median(arr[vy0:vy1, min(w - 1, x + 2)]))
+        left_v = float(np.median(arr[vy0:vy1, max(0, x - 2)]))
+        if right_v <= 55.0 and (med - right_v) >= 35.0 and (med - left_v) >= 25.0:
+            left_x = x
+            break
+
+    if left_x is None:
+        return None
+
+    right_x = w - 1
+    rx_start = max(left_x + 100, min(w - 1, icon_x + 40))
+    for x in range(rx_start, w):
+        col = arr[vy0:vy1, x]
+        med = float(np.median(col))
+        if med < 45.0 or med > 160.0:
+            continue
+        left_v = float(np.median(arr[vy0:vy1, max(0, x - 2)]))
+        if left_v <= 45.0 and (med - left_v) >= 25.0 and float((col >= 40.0).mean()) >= 0.60:
+            right_x = x
+            break
+
+    # Crop strictly inside the 1px popover border to exclude border lines and speech-bubble notch
+    inset = 2
+    l = max(0, left_x + inset)
+    t = max(0, top_y + inset)
+    r = min(w, right_x + 1 - inset)
+    b = min(h, bottom_y + 1 - inset)
+    rw = r - l
+    rh = b - t
+    if rw < 200 or rh < 150:
+        return None
+    return (l, t, rw, rh)
+
+
+def find_left_edge_reveal_bar(img: Image.Image) -> Optional[Tuple[int, int]]:
+    """Detect the white vertical reveal bar shown when hovering SAVIHost's bottom-left edge.
+
+    Returns (bar_x, click_y) in image coordinates, or None if not visible.
+    """
+    arr = np.asarray(img.convert("L"))
+    h, w = arr.shape
+    if h < 100 or w < 4:
+        return None
+
+    y0 = int(h * 0.45)
+    y1 = max(y0 + 1, int(h * 0.96))
+    x_max = min(24, w)
+    strip = arr[y0:y1, :x_max]
+    if strip.size == 0:
+        return None
+
+    # Solid white vertical handle (luminance >= 200 over >= 60% of lower pane height)
+    ratios = (strip >= 200).mean(axis=0)
+    best_x = int(np.argmax(ratios))
+    if float(ratios[best_x]) < 0.60:
+        return None
+
+    ys = np.where(strip[:, best_x] >= 200)[0]
+    click_y = y0 + int(np.median(ys)) if ys.size else int(h * 0.70)
+    return (best_x, click_y)
+
+
 def compute_positioned_rect(
     current_size: Tuple[int, int],
     target_pos: Tuple[int, int],
@@ -411,6 +557,21 @@ def _send_mouse_input(abs_x: int, abs_y: int, flags: int) -> None:
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), sizeof(INPUT))
 
 
+def _send_key_input(vk: int, key_up: bool = False) -> None:
+    """Dispatch a single Win32 SendInput keyboard event."""
+    inp = INPUT(
+        type=INPUT_KEYBOARD,
+        ki=KEYBDINPUT(
+            wVk=vk,
+            wScan=0,
+            dwFlags=KEYEVENTF_KEYUP if key_up else 0,
+            time=0,
+            dwExtraInfo=0,
+        ),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), sizeof(INPUT))
+
+
 class WindowManager:
     """Manages SAVIHost launch/alignment, client-area capture, and SendInput mouse actions."""
 
@@ -422,8 +583,62 @@ class WindowManager:
         self._last_target_label: str = ""
         self._tls = threading.local()
         self._tuner_rel_pos: Optional[Tuple[float, float]] = None
+        self._is_aligned: bool = False
+        self._aligned_hwnd: Optional[int] = None
+        self._aligned_client_size: Optional[Tuple[int, int]] = None
+        self._tuner_open: bool = False
+        self._tuner_rect: Optional[Tuple[int, int, int, int]] = None
+        self._tuner_miss_count: int = 0
+        self._tuner_grace_until: float = 0.0
+        self._tuner_last_detect_at: float = 0.0
+        self._on_tuner_state_change: Optional[Callable[[], None]] = None
         self._audio_ok_cache: Optional[bool] = None
         self._audio_checked_at: float = 0.0
+
+    def set_tuner_state_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        self._on_tuner_state_change = callback
+
+    def _notify_tuner_state_change(self) -> None:
+        if self._on_tuner_state_change is not None:
+            try:
+                self._on_tuner_state_change()
+            except Exception:
+                pass
+
+    def is_tuner_open(self) -> bool:
+        return self._tuner_open
+
+    def get_tuner_rect_size(self) -> Optional[dict]:
+        if not self._tuner_rect:
+            return None
+        return {"width": self._tuner_rect[2], "height": self._tuner_rect[3]}
+
+    def _reset_aligned_state(self) -> None:
+        self._is_aligned = False
+        self._aligned_hwnd = None
+        self._aligned_client_size = None
+
+    def is_aligned(self, hwnd: Optional[int] = None) -> bool:
+        """Return True if SAVIHost has been aligned and its window geometry has not drifted."""
+        if not self._is_aligned:
+            return False
+        if hwnd is None:
+            hwnd = self.find_stadium_hwnd()
+        if not hwnd or hwnd != self._aligned_hwnd or win32gui.IsIconic(hwnd):
+            self._reset_aligned_state()
+            return False
+        if self._aligned_client_size is not None:
+            try:
+                cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
+                cw, ch = cr - cl, cb - ct
+                aw, ah = self._aligned_client_size
+                if abs(cw - aw) > 4 or abs(ch - ah) > 4:
+                    self._reset_aligned_state()
+                    return False
+            except Exception:
+                self._reset_aligned_state()
+                return False
+        return True
 
     def get_audio_status(self, force_refresh: bool = False, cache_ttl: float = 5.0) -> bool:
         """Return cached status of the configured audio interface."""
@@ -708,8 +923,11 @@ class WindowManager:
         if hwnd is None:
             hwnd = self.find_stadium_hwnd()
         if not hwnd:
+            self._reset_aligned_state()
             return False
 
+        self._reset_aligned_state()
+        resize_skipped = False
         try:
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -752,6 +970,7 @@ class WindowManager:
 
                     if abs(plug_w - target_w) > 16 or abs(plug_h - target_h) > 16:
                         if not self._activate_stadium():
+                            resize_skipped = True
                             print("[Window] skipped resize drag because SAVIHost could not be brought to foreground")
                         else:
                             time.sleep(0.08)
@@ -799,10 +1018,16 @@ class WindowManager:
                 win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
             )
             cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
-            print(f"[Window] aligned SAVIHost at ({x}, {y}), client={cr - cl}x{cb - ct}")
+            client_size = (cr - cl, cb - ct)
+            print(f"[Window] aligned SAVIHost at ({x}, {y}), client={client_size[0]}x{client_size[1]}")
             self.detect_and_cache_tuner_pos(hwnd)
+            if not resize_skipped and client_size[0] > 0 and client_size[1] > 0:
+                self._is_aligned = True
+                self._aligned_hwnd = hwnd
+                self._aligned_client_size = client_size
             return True
         except Exception as exc:
+            self._reset_aligned_state()
             print(f"[Window] align error: {exc}")
             return False
 
@@ -834,6 +1059,12 @@ class WindowManager:
             return False
         return self.align_stadium_window(hwnd)
 
+    def get_remote_target_kind(self) -> str:
+        """Return simplified active target kind ('main', 'menu', 'dialog', 'aux', or '')."""
+        if not self._last_target_label:
+            return ""
+        return self._last_target_label.split(":", 1)[0]
+
     def get_target_rect(self) -> Optional[Tuple[int, int, int, int]]:
         """Return (left, top, width, height) of the active target (main, menu, dialog, or aux panel)."""
         info = self._find_target_info()
@@ -864,14 +1095,25 @@ class WindowManager:
                 print(f"[PrintWindow] encode error: {exc}")
             return None
 
-    def _capture_mss(self, rect: Tuple[int, int, int, int], quality: int) -> Optional[bytes]:
-        """Fallback screen-rect capture via mss."""
+    def _capture_mss_pil(self, rect: Tuple[int, int, int, int]) -> Optional[Image.Image]:
+        """Capture a screen rect as a PIL RGB Image via mss."""
         left, top, width, height = rect
         monitor = {"left": left, "top": top, "width": width, "height": height}
         try:
             sct = self._get_sct()
             raw = sct.grab(monitor)
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception as exc:
+            if config.DEBUG_MODE:
+                print(f"[Capture] error: {exc}")
+            return None
+
+    def _capture_mss(self, rect: Tuple[int, int, int, int], quality: int) -> Optional[bytes]:
+        """Capture a screen rect as JPEG bytes via mss."""
+        img = self._capture_mss_pil(rect)
+        if img is None:
+            return None
+        try:
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=quality, optimize=False)
             return buf.getvalue()
@@ -879,6 +1121,82 @@ class WindowManager:
             if config.DEBUG_MODE:
                 print(f"[Capture] error: {exc}")
             return None
+
+    def refresh_tuner_state(self) -> bool:
+        """Detect whether the tuner popover is currently open and cache its screen rect."""
+        hwnd = self.find_stadium_hwnd()
+        main_rect = self._get_main_target_rect(hwnd)
+        if not hwnd or not main_rect:
+            changed = self._tuner_open
+            self._tuner_open = False
+            self._tuner_rect = None
+            if changed:
+                self._notify_tuner_state_change()
+            return False
+
+        img = self._capture_mss_pil(main_rect)
+        if img is None:
+            return self._tuner_open
+
+        found = detect_tuner_popover(img, icon_rel_pos=self._tuner_rel_pos)
+        self._tuner_last_detect_at = time.monotonic()
+        was_open = self._tuner_open
+        if found is not None:
+            fl, ft, fw, fh = found
+            self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
+            self._tuner_open = True
+            self._tuner_miss_count = 0
+        else:
+            self._tuner_open = False
+            self._tuner_rect = None
+            self._tuner_miss_count = 0
+        if was_open != self._tuner_open:
+            print(f"[Tuner] state changed: {was_open} -> {self._tuner_open}")
+            self._notify_tuner_state_change()
+        return self._tuner_open
+
+    def capture_tuner_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
+        """Capture only the cropped tuner popover region; auto-closes if popover disappears."""
+        hwnd = self.find_stadium_hwnd()
+        main_rect = self._get_main_target_rect(hwnd)
+        if not hwnd or not main_rect:
+            if self._tuner_open:
+                self._tuner_open = False
+                self._tuner_rect = None
+                self._notify_tuner_state_change()
+            return None
+
+        now = time.monotonic()
+        need_detect = self._tuner_rect is None or (now - self._tuner_last_detect_at) >= 0.45
+        if need_detect:
+            img = self._capture_mss_pil(main_rect)
+            if img is None:
+                return None
+            self._tuner_last_detect_at = now
+            found = detect_tuner_popover(img, icon_rel_pos=self._tuner_rel_pos)
+            if found is not None:
+                fl, ft, fw, fh = found
+                self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
+                self._tuner_miss_count = 0
+                crop = img.crop((fl, ft, fl + fw, ft + fh))
+                buf = io.BytesIO()
+                crop.save(buf, format="JPEG", quality=quality, optimize=False)
+                return buf.getvalue()
+
+            if now >= self._tuner_grace_until:
+                self._tuner_miss_count += 1
+                if self._tuner_miss_count >= 3 and self._tuner_open:
+                    self._tuner_open = False
+                    self._tuner_rect = None
+                    self._tuner_miss_count = 0
+                    print("[Tuner] popover closed externally")
+                    self._notify_tuner_state_change()
+                    return None
+            if self._tuner_rect is not None:
+                return self._capture_mss(self._tuner_rect, quality)
+            return None
+
+        return self._capture_mss(self._tuner_rect, quality)
 
     def capture_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
         """Capture the active target region (main window, popup menu, or aux dialog)."""
@@ -909,6 +1227,9 @@ class WindowManager:
                 continue
         if not procs:
             self._tuner_rel_pos = None
+            self._tuner_open = False
+            self._tuner_rect = None
+            self._reset_aligned_state()
             return True
         _, alive = psutil.wait_procs(procs, timeout=timeout)
         for proc in alive:
@@ -919,6 +1240,9 @@ class WindowManager:
         if alive:
             psutil.wait_procs(alive, timeout=2.0)
         self._tuner_rel_pos = None
+        self._tuner_open = False
+        self._tuner_rect = None
+        self._reset_aligned_state()
         print("[SAVIHost] stopped")
         return True
 
@@ -1013,15 +1337,25 @@ class WindowManager:
         """Public wrapper to bring SAVIHost forward when entering remote view."""
         return self._activate_stadium()
 
-    def pointer_down(self, nx: float, ny: float) -> bool:
+    def pointer_down(self, nx: float, ny: float, target: str = "remote") -> bool:
         """Move cursor to normalized position and press left mouse button."""
         with self._input_lock:
-            info = self._find_target_info()
-            if not info:
-                return False
-            label, focus_hwnd, rect = info
-            self._log_target_change(label, rect)
-            self._activate_stadium(target_hwnd=focus_hwnd)
+            if target == "tuner":
+                focus_hwnd = self.find_stadium_hwnd()
+                rect = self._tuner_rect
+                if rect is None:
+                    if self.refresh_tuner_state():
+                        rect = self._tuner_rect
+                if not focus_hwnd or not rect:
+                    return False
+                self._activate_stadium(target_hwnd=focus_hwnd)
+            else:
+                info = self._find_target_info()
+                if not info:
+                    return False
+                label, focus_hwnd, rect = info
+                self._log_target_change(label, rect)
+                self._activate_stadium(target_hwnd=focus_hwnd)
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
@@ -1126,6 +1460,64 @@ class WindowManager:
         nx, ny = pos if pos is not None else config.TUNER_ICON_REL_POS
         return self.click_normalized(nx, ny, main_only=True)
 
+    def toggle_tuner(self) -> bool:
+        """Ensure SAVIHost is aligned, toggle the PC tuner popover, and detect its open/closed state."""
+        hwnd = self.find_stadium_hwnd()
+        if not hwnd:
+            self._reset_aligned_state()
+            self._tuner_open = False
+            self._tuner_rect = None
+            return False
+
+        if not self.is_aligned(hwnd):
+            print("[Tuner] window not aligned; aligning before tuner toggle")
+            self.align_stadium_window(hwnd)
+            hwnd = self.find_stadium_hwnd()
+
+        main_rect = self._get_main_target_rect(hwnd)
+        if not hwnd or not main_rect:
+            self._tuner_open = False
+            self._tuner_rect = None
+            return False
+
+        was_open = self._tuner_open
+        before_img = self._capture_mss_pil(main_rect)
+        if before_img is not None:
+            was_open = detect_tuner_popover(before_img, icon_rel_pos=self._tuner_rel_pos) is not None
+
+        if not self.click_tuner():
+            return self._tuner_open
+
+        # Poll briefly until UI reflects the toggled popover state
+        desired_open = not was_open
+        detected: Optional[Tuple[int, int, int, int]] = None
+        for _ in range(4):
+            time.sleep(0.14)
+            img = self._capture_mss_pil(main_rect)
+            if img is None:
+                continue
+            detected = detect_tuner_popover(img, icon_rel_pos=self._tuner_rel_pos)
+            is_open_now = detected is not None
+            if is_open_now == desired_open:
+                break
+
+        self._tuner_last_detect_at = time.monotonic()
+        self._tuner_miss_count = 0
+        if detected is not None:
+            fl, ft, fw, fh = detected
+            self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
+            self._tuner_open = True
+            self._tuner_grace_until = time.monotonic() + 0.5
+            print(f"[Tuner] toggled: {was_open} -> True ({fw}x{fh})")
+        else:
+            self._tuner_rect = None
+            self._tuner_open = False
+            self._tuner_grace_until = 0.0
+            print(f"[Tuner] toggled: {was_open} -> False")
+
+        self._notify_tuner_state_change()
+        return self._tuner_open
+
     def right_click_normalized(self, nx: float, ny: float, hold_sec: float = 0.04) -> bool:
         """Perform a right-click at normalized target coordinates (opens SAVIHost popup menu)."""
         with self._input_lock:
@@ -1145,3 +1537,94 @@ class WindowManager:
             self._drag_target_rect = None
             self._last_abs_pos = (abs_x, abs_y)
             return True
+
+    def shift_click_normalized(self, nx: float, ny: float, hold_sec: float = 0.04) -> bool:
+        """Perform a Shift+left-click at normalized target coordinates (e.g., snapshot assignment)."""
+        with self._input_lock:
+            info = self._find_target_info()
+            if not info:
+                return False
+            label, focus_hwnd, rect = info
+            self._log_target_change(label, rect)
+            self._activate_stadium(target_hwnd=focus_hwnd)
+            time.sleep(0.05)
+            abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
+            _send_key_input(VK_SHIFT, key_up=False)
+            try:
+                time.sleep(0.02)
+                _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
+                _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
+                time.sleep(hold_sec)
+                _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
+                time.sleep(0.02)
+            finally:
+                _send_key_input(VK_SHIFT, key_up=True)
+            self._is_dragging = False
+            self._drag_target_rect = None
+            self._last_abs_pos = (abs_x, abs_y)
+            return True
+
+    def open_effect_browser(self, hover_offsets: Tuple[int, ...] = (2, 5, 8, 12)) -> bool:
+        """Hover SAVIHost's lower-left edge to reveal the white handle bar, then click it."""
+        with self._input_lock:
+            info = self._find_target_info()
+            if not info:
+                return False
+            label, focus_hwnd, _rect = info
+            if label != "main" or not focus_hwnd:
+                print(f"[Window] skipped open_effect_browser while target={label}")
+                return False
+
+            main_rect = self._get_main_target_rect(focus_hwnd)
+            if not main_rect:
+                return False
+
+            self._activate_stadium(target_hwnd=focus_hwnd)
+            time.sleep(0.06)
+
+            ml, mt, mw, mh = main_rect
+            strip_w = min(28, max(8, mw))
+            strip_rect = (ml, mt, strip_w, mh)
+            hover_y = mt + int(mh * 0.70)
+            vs = get_virtual_screen()
+
+            def _click_bar(bar_xy: Tuple[int, int]) -> bool:
+                bx = ml + bar_xy[0]
+                by = mt + bar_xy[1]
+                nx = (bx - ml) / max(1, mw - 1)
+                ny = (by - mt) / max(1, mh - 1)
+                ax, ay = normalized_to_virtual_desktop(nx, ny, main_rect, vs)
+                _send_mouse_input(ax, ay, MOUSEEVENTF_MOVE)
+                time.sleep(0.02)
+                _send_mouse_input(ax, ay, MOUSEEVENTF_LEFTDOWN)
+                time.sleep(0.04)
+                _send_mouse_input(ax, ay, MOUSEEVENTF_LEFTUP)
+                self._is_dragging = False
+                self._drag_target_rect = None
+                self._last_abs_pos = (ax, ay)
+                print(f"[Window] effect browser opened via reveal bar at ({bar_xy[0]}, {bar_xy[1]})")
+                return True
+
+            # Check if reveal bar is already visible before moving cursor
+            initial_strip = self._capture_mss_pil(strip_rect)
+            if initial_strip is not None:
+                bar = find_left_edge_reveal_bar(initial_strip)
+                if bar is not None:
+                    return _click_bar(bar)
+
+            for dx in hover_offsets:
+                hx = ml + min(mw - 1, max(0, dx))
+                nx = (hx - ml) / max(1, mw - 1)
+                ny = (hover_y - mt) / max(1, mh - 1)
+                ax, ay = normalized_to_virtual_desktop(nx, ny, main_rect, vs)
+                _send_mouse_input(ax, ay, MOUSEEVENTF_MOVE)
+                time.sleep(0.14)
+                strip_img = self._capture_mss_pil(strip_rect)
+                if strip_img is None:
+                    continue
+                bar = find_left_edge_reveal_bar(strip_img)
+                if bar is not None:
+                    return _click_bar(bar)
+
+            print("[Window] effect browser reveal bar not detected")
+            return False

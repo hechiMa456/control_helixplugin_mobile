@@ -2,18 +2,27 @@ const MIN_ZOOM = 1.0;
 const MAX_ZOOM = 4.0;
 const POINTER_DOWN_DELAY_MS = 60;
 
-export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, sendRestartStadium }) {
+export function initRemoteTab({
+  sendPointer,
+  sendRightClick,
+  sendShiftClick = () => {},
+  sendOpenEffectBrowser = () => {},
+  sendAlignWindow,
+  sendRestartStadium,
+}) {
   const stage = document.getElementById("remote-stage");
   const canvas = document.getElementById("remote-canvas");
   const placeholder = document.getElementById("remote-placeholder");
   const ctx = canvas.getContext("2d", { alpha: false });
 
   const rightClickBtn = document.getElementById("btn-right-click");
+  const shiftClickBtn = document.getElementById("btn-shift-click");
   const alignBtn = document.getElementById("btn-align-window");
   const restartBtn = document.getElementById("btn-restart-stadium");
+  const openBrowserBtn = document.getElementById("btn-open-effect-browser");
 
   let isActive = false;
-  let rightClickArmed = false;
+  let armedMode = "none"; // "none" | "right" | "shift"
   let zoom = 1.0;
   let panX = 0; // CSS px offset from centered image
   let panY = 0;
@@ -98,11 +107,17 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
     return { nx, ny };
   }
 
-  function setRightClickArmed(armed) {
-    rightClickArmed = Boolean(armed);
+  function setArmedMode(mode) {
+    armedMode = mode === "right" || mode === "shift" ? mode : "none";
     if (rightClickBtn) {
-      rightClickBtn.classList.toggle("armed", rightClickArmed);
-      rightClickBtn.textContent = rightClickArmed ? "右クリック待機" : "右クリック";
+      const on = armedMode === "right";
+      rightClickBtn.classList.toggle("armed", on);
+      rightClickBtn.setAttribute("aria-pressed", String(on));
+    }
+    if (shiftClickBtn) {
+      const on = armedMode === "shift";
+      shiftClickBtn.classList.toggle("armed", on);
+      shiftClickBtn.setAttribute("aria-pressed", String(on));
     }
   }
 
@@ -167,7 +182,13 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
 
   if (rightClickBtn) {
     rightClickBtn.addEventListener("click", () => {
-      setRightClickArmed(!rightClickArmed);
+      setArmedMode(armedMode === "right" ? "none" : "right");
+    });
+  }
+
+  if (shiftClickBtn) {
+    shiftClickBtn.addEventListener("click", () => {
+      setArmedMode(armedMode === "shift" ? "none" : "shift");
     });
   }
 
@@ -180,6 +201,28 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
       if (confirm("Helix Stadium Native を再起動しますか？")) {
         sendRestartStadium();
       }
+    });
+  }
+
+  let openBrowserAllowed = true;
+  let openBrowserBusy = false;
+
+  function syncOpenBrowserDisabled() {
+    if (!openBrowserBtn) return;
+    openBrowserBtn.disabled = !openBrowserAllowed || openBrowserBusy;
+  }
+
+  if (openBrowserBtn) {
+    openBrowserBtn.addEventListener("click", () => {
+      if (openBrowserBtn.disabled) return;
+      setArmedMode("none");
+      openBrowserBusy = true;
+      syncOpenBrowserDisabled();
+      sendOpenEffectBrowser();
+      setTimeout(() => {
+        openBrowserBusy = false;
+        syncOpenBrowserDisabled();
+      }, 450);
     });
   }
 
@@ -198,7 +241,7 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
       // Transition into 2-finger pinch/pan: cancel pending click or active PC drag
       cancelPendingDown();
       releasePcIfDragging();
-      setRightClickArmed(false);
+      setArmedMode("none");
       controlPointerId = null;
       inPinchGesture = true;
       beginPinch();
@@ -209,7 +252,7 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
     if (inPinchGesture) return;
     controlPointerId = e.pointerId;
 
-    if (rightClickArmed) {
+    if (armedMode !== "none") {
       return;
     }
 
@@ -243,7 +286,7 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
       return;
     }
 
-    if (e.pointerId !== controlPointerId || rightClickArmed) return;
+    if (e.pointerId !== controlPointerId || armedMode !== "none") return;
 
     const coords = clientToNormalized(e.clientX, e.clientY);
     if (pendingDownTimer !== null) {
@@ -274,13 +317,16 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
     if (e.pointerId !== controlPointerId) return;
     controlPointerId = null;
 
-    if (rightClickArmed) {
-      if (isCancel) {
-        setRightClickArmed(false);
-      } else {
+    if (armedMode !== "none") {
+      const mode = armedMode;
+      setArmedMode("none");
+      if (!isCancel) {
         const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
-        setRightClickArmed(false);
-        sendRightClick(nx, ny);
+        if (mode === "right") {
+          sendRightClick(nx, ny);
+        } else if (mode === "shift") {
+          sendShiftClick(nx, ny);
+        }
       }
       return;
     }
@@ -349,7 +395,7 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
     controlPointerId = null;
     inPinchGesture = false;
     cancelPendingDown();
-    setRightClickArmed(false);
+    setArmedMode("none");
     releasePcIfDragging();
   }
 
@@ -359,11 +405,17 @@ export function initRemoteTab({ sendPointer, sendRightClick, sendAlignWindow, se
     restartBtn.textContent = restarting ? "再起動中..." : "再起動";
   }
 
+  function setTargetKind(kind) {
+    openBrowserAllowed = !(kind && kind !== "main");
+    syncOpenBrowserDisabled();
+  }
+
   return {
     onFrame,
     setSourceSize,
     onActivate,
     onDeactivate,
     setRestarting,
+    setTargetKind,
   };
 }

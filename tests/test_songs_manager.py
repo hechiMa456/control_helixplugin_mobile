@@ -25,16 +25,17 @@ class TestSongsManager(unittest.TestCase):
                 song_id=None,
                 title="テスト曲",
                 artist="Band",
-                speed=48.5,
+                speed=12,
                 body="[Am]テスト[G]歌詞",
             )
             self.assertEqual(created["title"], "テスト曲")
-            self.assertEqual(created["speed"], 48.5)
+            self.assertEqual(created["speed"], 12.0)
 
             loaded = mgr.get_song(created["id"])
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded["body"], "[Am]テスト[G]歌詞")
 
+            # Verify speed is clamped to [5, 20]
             updated = mgr.save_song(
                 song_id=created["id"],
                 title="テスト曲改",
@@ -43,7 +44,16 @@ class TestSongsManager(unittest.TestCase):
                 body="[C]更新",
             )
             self.assertEqual(updated["title"], "テスト曲改")
-            self.assertEqual(updated["speed"], 60.0)
+            self.assertEqual(updated["speed"], 20.0)
+
+            clamped_low = mgr.save_song(
+                song_id=created["id"],
+                title="テスト曲改",
+                artist="Band",
+                speed=1,
+                body="[C]更新",
+            )
+            self.assertEqual(clamped_low["speed"], 5.0)
 
             self.assertTrue(mgr.delete_song(created["id"]))
             self.assertIsNone(mgr.get_song(created["id"]))

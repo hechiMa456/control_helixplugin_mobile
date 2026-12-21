@@ -29,13 +29,26 @@
     <!-- Tab 1: Live / Lyrics & Chords -->
     <section id="tab-live" class="tab-panel active">
       <div class="live-toolbar">
+        <button
+          id="btn-live-tuner"
+          class="mini-btn tuner-btn"
+          type="button"
+          title="チューナー表示 (CC#19連動)"
+          aria-label="チューナー"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 3v7a3 3 0 0 0 6 0V3" />
+            <line x1="12" y1="13" x2="12" y2="21" />
+          </svg>
+        </button>
         <button id="btn-open-songs" class="song-select-btn" type="button">
           <span id="current-song-title">曲を選択</span>
           <span class="chevron">▾</span>
         </button>
         <div class="speed-controls">
           <button id="btn-speed-down" class="mini-btn" type="button" aria-label="遅く">－</button>
-          <span id="speed-label" class="speed-label">35</span>
+          <span id="speed-label" class="speed-label">10</span>
           <button id="btn-speed-up" class="mini-btn" type="button" aria-label="速く">＋</button>
           <button id="btn-speed-save" class="mini-btn accent" type="button">保存</button>
         </div>
@@ -71,8 +84,12 @@
     <!-- Tab 2: Remote Control -->
     <section id="tab-remote" class="tab-panel">
       <div class="remote-toolbar">
-        <div class="mode-group">
-          <button id="btn-right-click" class="mini-btn" type="button" title="次のタップで右クリックを1回送信">右クリック</button>
+        <div class="tool-group left">
+          <button id="btn-right-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップで右クリックを1回送信">右クリック</button>
+          <button id="btn-shift-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップでShift+左クリックを1回送信">Shift</button>
+        </div>
+        <div class="tool-group right">
+          <button id="btn-open-effect-browser" class="mini-btn" type="button" title="エフェクト一覧を開く">一覧を開く</button>
           <button id="btn-align-window" class="mini-btn" type="button" title="PCウィンドウ再整列">整列</button>
           <button id="btn-restart-stadium" class="mini-btn danger-outline" type="button" title="Helix Stadium Native を再起動">再起動</button>
         </div>
@@ -83,6 +100,20 @@
         <div id="remote-placeholder" class="remote-placeholder">映像待機中...</div>
       </div>
     </section>
+  </div>
+
+  <!-- Live Tuner Overlay Modal -->
+  <div id="tuner-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="チューナー">
+    <div class="modal-card tuner-modal-card">
+      <div class="modal-header">
+        <h2>チューナー</h2>
+        <button id="btn-close-tuner" class="mini-btn" type="button">✕ 閉じる</button>
+      </div>
+      <div id="tuner-stage" class="tuner-stage">
+        <canvas id="tuner-canvas"></canvas>
+        <div id="tuner-placeholder" class="remote-placeholder">チューナー映像待機中...</div>
+      </div>
+    </div>
   </div>
 
   <!-- Song Picker & Editor Modal -->
@@ -116,7 +147,7 @@
           </label>
           <label class="field-label small">
             スクロール速度
-            <input id="edit-song-speed" type="number" min="5" max="200" step="1" value="35" />
+            <input id="edit-song-speed" type="number" min="5" max="20" step="1" value="10" />
           </label>
         </div>
         <label class="field-label">

@@ -1,8 +1,12 @@
 :root {
   --bg: #0b0d12;
+  --nav-bg: #07090e;
+  --subbar-bg: #0d111a;
   --surface: #141823;
-  --surface-2: #1c2233;
+  --toolbar-bg: #1a2133;
+  --surface-2: #222b40;
   --border: #2a3247;
+  --border-strong: #374563;
   --text: #f1f5f9;
   --muted: #94a3b8;
   --accent: #38bdf8;
@@ -38,27 +42,29 @@ html, body {
   height: 100%;
 }
 
-/* Top Navigation */
+/* Top Navigation (Folder-tab hierarchy) */
 .top-nav {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  padding: 6px 10px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  gap: 8px;
+  padding: 6px 10px 0 10px;
+  background: var(--nav-bg);
   flex-shrink: 0;
 }
 
 .tab-group {
   display: flex;
-  gap: 6px;
+  align-items: flex-end;
+  gap: 4px;
 }
 
 .tab-btn {
-  padding: 8px 16px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-2);
+  padding: 8px 16px 9px 16px;
+  border: 1px solid #1c2436;
+  border-bottom: none;
+  border-radius: 10px 10px 0 0;
+  background: #0f131d;
   color: var(--muted);
   font-size: 14px;
   font-weight: 700;
@@ -66,14 +72,21 @@ html, body {
 }
 
 .tab-btn.active {
-  background: var(--accent);
-  color: #04101c;
-  border-color: var(--accent);
+  background: var(--toolbar-bg);
+  color: var(--text);
+  border-color: var(--border-strong);
+  border-top: 2px solid var(--accent);
+  border-bottom: 1px solid var(--toolbar-bg);
+  margin-bottom: -1px;
+  position: relative;
+  z-index: 2;
 }
 
 .status-pills {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  gap: 5px;
+  padding-bottom: 6px;
 }
 
 .status-dot {
@@ -112,11 +125,31 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 8px 10px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  background: var(--toolbar-bg);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   flex-shrink: 0;
+  position: relative;
+  z-index: 1;
+}
+
+.tuner-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  color: var(--chord);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.tuner-btn.active {
+  background: rgba(251, 191, 36, 0.28);
+  border-color: var(--chord);
+  color: #fef3c7;
 }
 
 .song-select-btn {
@@ -174,9 +207,10 @@ html, body {
 }
 
 .mini-btn.armed {
-  background: rgba(251, 191, 36, 0.25);
+  background: rgba(251, 191, 36, 0.26);
   border-color: var(--chord);
   color: #fde68a;
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.45);
 }
 
 .mini-btn.danger-outline {
@@ -193,7 +227,7 @@ html, body {
   padding: 4px 12px;
   font-size: 11px;
   color: var(--muted);
-  background: #0e121b;
+  background: var(--subbar-bg);
   border-bottom: 1px solid #1a2030;
   text-align: center;
   flex-shrink: 0;
@@ -247,25 +281,38 @@ html, body {
   margin-bottom: 2px;
 }
 
+.lyric-line.inline-chord-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  row-gap: 6px;
+}
+
 .chord-pair {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-start;
-  vertical-align: bottom;
-  margin-right: 1px;
+  justify-content: flex-end;
+  margin: 0;
 }
 
 .chord-tag {
   color: var(--chord);
   font-size: 13px;
   font-weight: 800;
-  line-height: 1.15;
-  padding-right: 5px;
-  min-height: 15px;
+  line-height: 15px;
+  height: 15px;
+  white-space: pre;
+  padding-right: 4px;
+}
+
+.chord-tag.empty {
+  padding-right: 0;
 }
 
 .chord-text {
   line-height: 1.35;
+  white-space: pre;
 }
 
 /* Separated Output Level Footer */
@@ -308,16 +355,59 @@ html, body {
   justify-content: space-between;
   gap: 6px;
   padding: 8px 10px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  background: var(--toolbar-bg);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   flex-shrink: 0;
-  flex-wrap: wrap;
+  position: relative;
+  z-index: 1;
 }
 
-.zoom-group, .mode-group {
+.tool-group {
   display: flex;
-  gap: 4px;
+  gap: 5px;
   align-items: center;
+}
+
+.tool-group.right {
+  margin-left: auto;
+}
+
+.remote-toolbar .mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* Live Tuner Overlay */
+.tuner-modal-card {
+  max-width: 96vw;
+  width: 100%;
+  background: #0b0d12;
+  border-color: var(--border-strong);
+}
+
+.tuner-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  max-height: 70vh;
+  background: #0b0d12;
+  overflow: hidden;
+  touch-action: none;
+}
+
+#tuner-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
 }
 
 .zoom-btn {

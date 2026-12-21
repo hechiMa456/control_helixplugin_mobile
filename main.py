@@ -99,21 +99,23 @@ async def async_main() -> None:
     loop = asyncio.get_running_loop()
 
     def _trigger_tuner() -> None:
-        ok = window_manager.click_tuner()
-        if not ok:
-            print("[Tuner] SAVIHost window not ready for tuner toggle")
+        if not window_manager.toggle_tuner():
+            if not window_manager.is_stadium_running():
+                print("[Tuner] SAVIHost window not ready for tuner toggle")
 
     web_server_ref: list[WebServer] = []
 
-    def _on_midi_status_change() -> None:
+    def _on_status_change() -> None:
         if web_server_ref:
             loop.call_soon_threadsafe(
                 lambda: asyncio.create_task(web_server_ref[0].broadcast_state())
             )
 
+    window_manager.set_tuner_state_callback(_on_status_change)
+
     midi_handler = MidiHandler(
         on_tuner_trigger=_trigger_tuner,
-        on_status_change=_on_midi_status_change,
+        on_status_change=_on_status_change,
     )
     web_server = WebServer(
         window_manager=window_manager,

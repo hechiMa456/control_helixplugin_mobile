@@ -16,8 +16,12 @@ from web_server import WebServer
 class FakeWindowManager:
     def __init__(self) -> None:
         self.capture_calls = 0
+        self.tuner_capture_calls = 0
         self.pointer_events = []
         self.right_clicks = []
+        self.shift_clicks = []
+        self.opened_browser = False
+        self.tuner_open = False
         self.aligned = False
         self.activated = False
         self.restarted = False
@@ -43,12 +47,40 @@ class FakeWindowManager:
         self.right_clicks.append((x, y))
         return True
 
+    def shift_click_normalized(self, x, y):
+        self.shift_clicks.append((x, y))
+        return True
+
+    def open_effect_browser(self):
+        self.opened_browser = True
+        return True
+
+    def get_remote_target_kind(self):
+        return "main"
+
+    def is_tuner_open(self):
+        return self.tuner_open
+
+    def get_tuner_rect_size(self):
+        return {"width": 640, "height": 400} if self.tuner_open else None
+
+    def refresh_tuner_state(self):
+        return self.tuner_open
+
+    def toggle_tuner(self):
+        self.tuner_open = not self.tuner_open
+        return self.tuner_open
+
     def capture_jpeg(self):
         self.capture_calls += 1
         return b"\xff\xd8\xff\xe0FAKEJPEG"
 
-    def pointer_down(self, x, y):
-        self.pointer_events.append(("down", x, y))
+    def capture_tuner_jpeg(self):
+        self.tuner_capture_calls += 1
+        return b"\xff\xd8\xff\xe0FAKETUNER"
+
+    def pointer_down(self, x, y, target="remote"):
+        self.pointer_events.append(("down", x, y, target))
         return True
 
     def pointer_move(self, x, y):
@@ -98,14 +130,14 @@ class TestWebServer(AioHTTPTestCase):
 
         resp = await self.client.post(
             "/api/songs",
-            json={"title": "Live Song", "artist": "Me", "speed": 42, "body": "[Am]Hello"},
+            json={"title": "Live Song", "artist": "Me", "speed": 14, "body": "[Am]Hello"},
         )
         self.assertEqual(resp.status, 201)
         song_id = (await resp.json())["song"]["id"]
 
         resp = await self.client.get(f"/api/songs/{song_id}")
         self.assertEqual(resp.status, 200)
-        self.assertEqual((await resp.json())["song"]["speed"], 42.0)
+        self.assertEqual((await resp.json())["song"]["speed"], 14.0)
 
         resp = await self.client.delete(f"/api/songs/{song_id}")
         self.assertEqual(resp.status, 200)
@@ -118,6 +150,7 @@ class TestWebServer(AioHTTPTestCase):
             self.assertEqual(init_msg["type"], "state")
             self.assertIn("midi_input_ok", init_msg)
             self.assertIn("midi_output_ok", init_msg)
+            self.assertEqual(init_msg["remote_target"], "main")
             self.assertTrue(init_msg["audio_ok"])
             await asyncio.sleep(0.12)
             # Live tab by default -> zero captures
@@ -138,6 +171,8 @@ class TestWebServer(AioHTTPTestCase):
             await ws.send_json({"type": "pointer_move", "x": 0.30, "y": 0.70})
             await ws.send_json({"type": "pointer_up", "x": 0.30, "y": 0.70})
             await ws.send_json({"type": "right_click", "x": 0.40, "y": 0.50})
+            await ws.send_json({"type": "shift_click", "x": 0.60, "y": 0.45})
+            await ws.send_json({"type": "open_effect_browser"})
             await ws.send_json({"type": "restart_stadium"})
             await ws.send_json({"type": "output_level", "value": 88})
             await ws.send_json({"type": "set_tab", "tab": "live"})
@@ -146,13 +181,32 @@ class TestWebServer(AioHTTPTestCase):
             self.assertEqual(self.midi.output_level, 88)
             self.assertEqual(
                 self.fake_wm.pointer_events,
-                [("down", 0.25, 0.75), ("move", 0.30, 0.70), ("up", 0.30, 0.70)],
+                [("down", 0.25, 0.75, "remote"), ("move", 0.30, 0.70), ("up", 0.30, 0.70)],
             )
             self.assertEqual(self.fake_wm.right_clicks, [(0.40, 0.50)])
+            self.assertEqual(self.fake_wm.shift_clicks, [(0.60, 0.45)])
+            self.assertTrue(self.fake_wm.opened_browser)
             self.assertTrue(self.fake_wm.restarted)
             calls_after_live = self.fake_wm.capture_calls
             await asyncio.sleep(0.15)
             self.assertEqual(self.fake_wm.capture_calls, calls_after_live)
+
+            # Live tab tuner toggle streams cropped tuner JPEG and accepts target="tuner" taps
+            await ws.send_json({"type": "toggle_tuner"})
+            got_tuner = False
+            for _ in range(15):
+                msg = await ws.receive()
+                if msg.data == b"\xff\xd8\xff\xe0FAKETUNER":
+                    got_tuner = True
+                    break
+            self.assertTrue(got_tuner)
+            self.assertTrue(self.fake_wm.tuner_open)
+            await ws.send_json({"type": "pointer_down", "x": 0.90, "y": 0.85, "target": "tuner"})
+            await ws.send_json({"type": "pointer_up", "x": 0.90, "y": 0.85})
+            await ws.send_json({"type": "toggle_tuner"})
+            await asyncio.sleep(0.1)
+            self.assertFalse(self.fake_wm.tuner_open)
+            self.assertIn(("down", 0.90, 0.85, "tuner"), self.fake_wm.pointer_events)
 
 
 if __name__ == "__main__":

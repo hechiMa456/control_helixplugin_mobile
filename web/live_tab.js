@@ -21,6 +21,36 @@ function isChordOnlyLine(line) {
   return hasChord;
 }
 
+const MIN_SPEED = 5;
+const MAX_SPEED = 20;
+const DEFAULT_SPEED = 10;
+const SPEED_STEP = 1;
+
+function appendChordPair(container, chordName, text) {
+  const pair = document.createElement("span");
+  pair.className = "chord-pair";
+
+  const chordEl = document.createElement("span");
+  chordEl.className = chordName ? "chord-tag" : "chord-tag empty";
+  chordEl.textContent = chordName || "\u00a0";
+
+  const textEl = document.createElement("span");
+  textEl.className = "chord-text";
+  textEl.textContent = text;
+
+  pair.appendChild(chordEl);
+  pair.appendChild(textEl);
+  container.appendChild(pair);
+}
+
+function appendPlainChunk(container, plain) {
+  // Group contiguous ASCII word characters so English words wrap cleanly; split CJK/spaces per char
+  const parts = plain.match(/[A-Za-z0-9'’-]+|[\s\S]/g) || [];
+  for (const part of parts) {
+    appendChordPair(container, "", part);
+  }
+}
+
 function renderInlineBracketLine(line) {
   const container = document.createElement("div");
   container.className = "lyric-line";
@@ -31,38 +61,20 @@ function renderInlineBracketLine(line) {
   let hasBracket = false;
 
   while ((match = regex.exec(line)) !== null) {
-    hasBracket = true;
+    if (!hasBracket) {
+      hasBracket = true;
+      container.classList.add("inline-chord-line");
+    }
     if (match.index > lastIndex) {
-      const plain = line.slice(lastIndex, match.index);
-      const span = document.createElement("span");
-      span.className = "chord-text";
-      span.textContent = plain;
-      container.appendChild(span);
+      appendPlainChunk(container, line.slice(lastIndex, match.index));
     }
 
     const chordName = match[1];
     const afterIdx = regex.lastIndex;
     const nextChar = afterIdx < line.length && line[afterIdx] !== "[" ? line[afterIdx] : " ";
-    if (afterIdx < line.length && line[afterIdx] !== "[") {
-      lastIndex = afterIdx + 1;
-    } else {
-      lastIndex = afterIdx;
-    }
+    lastIndex = afterIdx < line.length && line[afterIdx] !== "[" ? afterIdx + 1 : afterIdx;
 
-    const pair = document.createElement("span");
-    pair.className = "chord-pair";
-
-    const chordEl = document.createElement("span");
-    chordEl.className = "chord-tag";
-    chordEl.textContent = chordName;
-
-    const textEl = document.createElement("span");
-    textEl.className = "chord-text";
-    textEl.textContent = nextChar;
-
-    pair.appendChild(chordEl);
-    pair.appendChild(textEl);
-    container.appendChild(pair);
+    appendChordPair(container, chordName, nextChar);
   }
 
   if (!hasBracket) {
@@ -71,10 +83,7 @@ function renderInlineBracketLine(line) {
   }
 
   if (lastIndex < line.length) {
-    const tail = document.createElement("span");
-    tail.className = "chord-text";
-    tail.textContent = line.slice(lastIndex);
-    container.appendChild(tail);
+    appendPlainChunk(container, line.slice(lastIndex));
   }
   return container;
 }
@@ -120,7 +129,7 @@ function renderChordLyrics(body, targetEl) {
   }
 }
 
-export function initLiveTab() {
+export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () => {} } = {}) {
   const viewport = document.getElementById("lyrics-viewport");
   const content = document.getElementById("lyrics-content");
   const titleEl = document.getElementById("current-song-title");
@@ -128,10 +137,18 @@ export function initLiveTab() {
   const statusBar = document.getElementById("scroll-status-bar");
   const statusText = document.getElementById("scroll-status-text");
 
+  const btnLiveTuner = document.getElementById("btn-live-tuner");
   const btnOpenSongs = document.getElementById("btn-open-songs");
   const btnSpeedDown = document.getElementById("btn-speed-down");
   const btnSpeedUp = document.getElementById("btn-speed-up");
   const btnSpeedSave = document.getElementById("btn-speed-save");
+
+  const tunerModal = document.getElementById("tuner-modal");
+  const btnCloseTuner = document.getElementById("btn-close-tuner");
+  const tunerStage = document.getElementById("tuner-stage");
+  const tunerCanvas = document.getElementById("tuner-canvas");
+  const tunerPlaceholder = document.getElementById("tuner-placeholder");
+  const tunerCtx = tunerCanvas ? tunerCanvas.getContext("2d", { alpha: false }) : null;
 
   const modal = document.getElementById("song-modal");
   const modalTitle = document.getElementById("modal-title");
@@ -152,11 +169,197 @@ export function initLiveTab() {
 
   let songs = [];
   let currentSong = null;
-  let scrollSpeed = 35;
+  let scrollSpeed = DEFAULT_SPEED;
   let isScrolling = false;
   let rafId = null;
   let lastFrameTs = 0;
   let scrollAccumulator = 0;
+
+  // Live tuner overlay state
+  let tunerOpen = false;
+  let tunerSrcW = 640;
+  let tunerSrcH = 400;
+  let tunerBitmap = null;
+  let tunerDecoding = false;
+  let tunerPointerId = null;
+  let tunerDragging = false;
+  let tunerLastMoveAt = 0;
+
+  function resizeTunerCanvas() {
+    if (!tunerStage || !tunerCanvas) return;
+    const rect = tunerStage.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (tunerCanvas.width !== w || tunerCanvas.height !== h) {
+      tunerCanvas.width = w;
+      tunerCanvas.height = h;
+    }
+    drawTuner();
+  }
+
+  function getTunerDrawRect() {
+    const stageW = (tunerStage && tunerStage.clientWidth) || 1;
+    const stageH = (tunerStage && tunerStage.clientHeight) || 1;
+    const imgW = tunerBitmap ? tunerBitmap.width : tunerSrcW;
+    const imgH = tunerBitmap ? tunerBitmap.height : tunerSrcH;
+    const scale = Math.min(stageW / imgW, stageH / imgH);
+    const drawW = imgW * scale;
+    const drawH = imgH * scale;
+    const drawX = (stageW - drawW) / 2;
+    const drawY = (stageH - drawH) / 2;
+    return { stageW, stageH, drawX, drawY, drawW, drawH };
+  }
+
+  function drawTuner() {
+    if (!tunerCtx || !tunerStage) return;
+    const dpr = window.devicePixelRatio || 1;
+    tunerCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const { stageW, stageH, drawX, drawY, drawW, drawH } = getTunerDrawRect();
+    tunerCtx.fillStyle = "#0b0d12";
+    tunerCtx.fillRect(0, 0, stageW, stageH);
+    if (!tunerBitmap) return;
+    // Clip rounded corners matching the popover interior radius to hide any corner leakage
+    const scale = drawW / Math.max(1, tunerBitmap.width);
+    const radius = Math.max(0, Math.min(drawW / 2, drawH / 2, 10 * scale));
+    tunerCtx.save();
+    tunerCtx.beginPath();
+    if (typeof tunerCtx.roundRect === "function") {
+      tunerCtx.roundRect(drawX, drawY, drawW, drawH, radius);
+    } else {
+      tunerCtx.rect(drawX, drawY, drawW, drawH);
+    }
+    tunerCtx.clip();
+    tunerCtx.imageSmoothingEnabled = true;
+    tunerCtx.imageSmoothingQuality = "medium";
+    tunerCtx.drawImage(tunerBitmap, drawX, drawY, drawW, drawH);
+    tunerCtx.restore();
+  }
+
+  function tunerClientToNorm(clientX, clientY) {
+    const rect = tunerCanvas.getBoundingClientRect();
+    const { drawX, drawY, drawW, drawH } = getTunerDrawRect();
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left - drawX) / Math.max(1, drawW)));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top - drawY) / Math.max(1, drawH)));
+    return { nx, ny };
+  }
+
+  function setTunerSize(w, h) {
+    if (w > 0 && h > 0) {
+      tunerSrcW = w;
+      tunerSrcH = h;
+      if (tunerStage) {
+        tunerStage.style.aspectRatio = `${w} / ${h}`;
+      }
+      if (tunerOpen) requestAnimationFrame(resizeTunerCanvas);
+    }
+  }
+
+  function setTunerOpen(open) {
+    const next = Boolean(open);
+    const changed = next !== tunerOpen;
+    tunerOpen = next;
+    if (btnLiveTuner) {
+      btnLiveTuner.classList.toggle("active", tunerOpen);
+      btnLiveTuner.setAttribute("aria-pressed", String(tunerOpen));
+    }
+    if (tunerModal) {
+      tunerModal.classList.toggle("hidden", !tunerOpen);
+    }
+    if (tunerOpen) {
+      stopAutoScroll();
+      if (tunerPlaceholder) {
+        tunerPlaceholder.classList.toggle("hidden", Boolean(tunerBitmap));
+      }
+      requestAnimationFrame(resizeTunerCanvas);
+    } else if (changed) {
+      if (tunerDragging) {
+        sendTunerPointer("pointer_up", 0.5, 0.5);
+        tunerDragging = false;
+      }
+      tunerPointerId = null;
+      if (tunerBitmap) {
+        tunerBitmap.close();
+        tunerBitmap = null;
+      }
+      if (tunerPlaceholder) {
+        tunerPlaceholder.classList.remove("hidden");
+      }
+    }
+  }
+
+  async function onTunerFrame(blob) {
+    if (!tunerOpen || tunerDecoding) return;
+    tunerDecoding = true;
+    try {
+      const bmp = await createImageBitmap(blob);
+      if (tunerBitmap) tunerBitmap.close();
+      tunerBitmap = bmp;
+      if (tunerStage && bmp.width > 0 && bmp.height > 0) {
+        if (bmp.width !== tunerSrcW || bmp.height !== tunerSrcH) {
+          tunerSrcW = bmp.width;
+          tunerSrcH = bmp.height;
+          tunerStage.style.aspectRatio = `${bmp.width} / ${bmp.height}`;
+          resizeTunerCanvas();
+          return;
+        }
+      }
+      if (tunerPlaceholder) tunerPlaceholder.classList.add("hidden");
+      drawTuner();
+    } catch {
+      // ignore decode error
+    } finally {
+      tunerDecoding = false;
+    }
+  }
+
+  if (btnLiveTuner) {
+    btnLiveTuner.addEventListener("click", () => {
+      stopAutoScroll();
+      sendToggleTuner();
+    });
+  }
+  if (btnCloseTuner) {
+    btnCloseTuner.addEventListener("click", () => {
+      sendToggleTuner();
+    });
+  }
+  if (tunerCanvas) {
+    tunerCanvas.addEventListener("pointerdown", (e) => {
+      if (!tunerOpen) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      tunerPointerId = e.pointerId;
+      tunerDragging = true;
+      try {
+        tunerCanvas.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const { nx, ny } = tunerClientToNorm(e.clientX, e.clientY);
+      sendTunerPointer("pointer_down", nx, ny);
+    });
+    tunerCanvas.addEventListener("pointermove", (e) => {
+      if (!tunerOpen || !tunerDragging || e.pointerId !== tunerPointerId) return;
+      const now = performance.now();
+      if (now - tunerLastMoveAt < 20) return;
+      tunerLastMoveAt = now;
+      const { nx, ny } = tunerClientToNorm(e.clientX, e.clientY);
+      sendTunerPointer("pointer_move", nx, ny);
+    });
+    const endTunerPtr = (e) => {
+      if (e.pointerId !== tunerPointerId) return;
+      tunerPointerId = null;
+      if (!tunerDragging) return;
+      tunerDragging = false;
+      const { nx, ny } = tunerClientToNorm(e.clientX, e.clientY);
+      sendTunerPointer("pointer_up", nx, ny);
+    };
+    tunerCanvas.addEventListener("pointerup", endTunerPtr);
+    tunerCanvas.addEventListener("pointercancel", endTunerPtr);
+  }
+  window.addEventListener("resize", () => {
+    if (tunerOpen) resizeTunerCanvas();
+  });
 
   function updateScrollUi() {
     statusBar.classList.toggle("scrolling", isScrolling);
@@ -240,13 +443,13 @@ export function initLiveTab() {
   });
 
   function setSpeed(nextSpeed) {
-    scrollSpeed = Math.max(5, Math.min(200, Math.round(Number(nextSpeed) || 35)));
+    scrollSpeed = Math.max(MIN_SPEED, Math.min(MAX_SPEED, Math.round(Number(nextSpeed) || DEFAULT_SPEED)));
     speedLabel.textContent = String(scrollSpeed);
     updateScrollUi();
   }
 
-  btnSpeedDown.addEventListener("click", () => setSpeed(scrollSpeed - 5));
-  btnSpeedUp.addEventListener("click", () => setSpeed(scrollSpeed + 5));
+  btnSpeedDown.addEventListener("click", () => setSpeed(scrollSpeed - SPEED_STEP));
+  btnSpeedUp.addEventListener("click", () => setSpeed(scrollSpeed + SPEED_STEP));
 
   btnSpeedSave.addEventListener("click", async () => {
     if (!currentSong) return;
@@ -277,7 +480,7 @@ export function initLiveTab() {
     titleEl.textContent = currentSong.artist
       ? `${currentSong.title} - ${currentSong.artist}`
       : currentSong.title;
-    setSpeed(currentSong.speed ?? 35);
+    setSpeed(currentSong.speed ?? DEFAULT_SPEED);
     renderChordLyrics(currentSong.body, content);
   }
 
@@ -365,7 +568,7 @@ export function initLiveTab() {
     const payload = {
       title: editTitleInput.value.trim(),
       artist: editArtistInput.value.trim(),
-      speed: Number(editSpeedInput.value) || 35,
+      speed: Number(editSpeedInput.value) || DEFAULT_SPEED,
       body: editBodyInput.value,
     };
 
@@ -405,5 +608,9 @@ export function initLiveTab() {
 
   return {
     stopAutoScroll,
+    setTunerOpen,
+    setTunerSize,
+    isTunerOpen: () => tunerOpen,
+    onTunerFrame,
   };
 }
