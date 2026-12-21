@@ -13,20 +13,6 @@ DEFAULT_SCROLL_SPEED = 10.0
 MIN_SCROLL_SPEED = 5.0
 MAX_SCROLL_SPEED = 20.0
 
-SAMPLE_SONG_CONTENT = """@title: サンプル曲 (ChordWiki形式)
-@artist: Demo
-@speed: 10
-
-# セクションコメント（# 行）
-{ci:Intro / Bass out}
-[Am]静かな夜に [G]響く[C]メロディ [|] [F]画面タップで [G]スクロール[C]開始
-
-{soc}
-[F]サビは {soc}〜{eoc} で枠表示
-[C]もう一回タップで [G]すぐに[C]停止
-{eoc}
-"""
-
 
 def sanitize_song_id(raw_id: str) -> str:
     """Validate and normalize a song_id so it maps safely to a single .txt file."""
@@ -111,16 +97,6 @@ class SongsManager:
         self.songs_dir = os.path.abspath(songs_dir)
         self._io_lock = threading.Lock()
         os.makedirs(self.songs_dir, exist_ok=True)
-        self.ensure_default_song()
-
-    def ensure_default_song(self) -> None:
-        """Create a starter sample song if the songs directory is empty."""
-        with self._io_lock:
-            existing = [f for f in os.listdir(self.songs_dir) if f.lower().endswith(".txt")]
-            if not existing:
-                path = os.path.join(self.songs_dir, "01_sample.txt")
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(SAMPLE_SONG_CONTENT)
 
     def _path_for_id(self, song_id: str) -> str:
         safe_id = sanitize_song_id(song_id)
