@@ -30,7 +30,7 @@ def convert_cc20_curve(cc_value: int, curve_type: str = "A") -> int:
 
 
 class MidiHandler:
-    """Handles MIDI Captain -> loopPYtoHX routing, CC#20 transforms, CC#22 output level, and Tuner click."""
+    """Handles MIDI Captain -> PYtoHSN routing, CC#20 transforms, CC#22 output level, and Tuner click."""
 
     def __init__(
         self,
@@ -65,29 +65,46 @@ class MidiHandler:
 
     @property
     def input_connected(self) -> bool:
-        return bool(self._inport and not self._inport.closed)
+        with self._in_lock:
+            port = self._inport
+            return bool(port and not port.closed)
 
     @property
     def output_connected(self) -> bool:
-        return bool(self._outport and not self._outport.closed)
+        with self._out_lock:
+            port = self._outport
+            return bool(port and not port.closed)
 
     @property
     def is_connected(self) -> bool:
         return self.input_connected and self.output_connected
 
     def get_status(self) -> dict:
+        in_ok = self.input_connected
+        out_ok = self.output_connected
+        with self._in_lock:
+            in_name = self._input_port_name
+        with self._out_lock:
+            out_name = self._output_port_name
         return {
-            "connected": self.is_connected,
-            "input_connected": self.input_connected,
-            "output_connected": self.output_connected,
-            "input_port": self._input_port_name,
-            "output_port": self._output_port_name,
+            "connected": in_ok and out_ok,
+            "input_connected": in_ok,
+            "output_connected": out_ok,
+            "input_port": in_name,
+            "output_port": out_name,
             "output_level": self._output_level,
         }
 
     def _debug(self, msg: str) -> None:
         if config.DEBUG_MODE:
             print(msg)
+
+    def _safe_get_port_names(self, getter: Callable[[], list[str]], kind: str) -> list[str]:
+        try:
+            return list(getter())
+        except Exception as exc:
+            self._debug(f"[MIDI] failed to list {kind} ports: {exc}")
+            return []
 
     def _find_port(self, names: list[str], query: str) -> Optional[str]:
         for name in names:
@@ -114,8 +131,10 @@ class MidiHandler:
         out_ok = False
         in_ok = False
         while time.monotonic() < deadline:
-            out_ok = bool(self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME))
-            in_ok = bool(self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME))
+            out_names = self._safe_get_port_names(mido.get_output_names, "output")
+            in_names = self._safe_get_port_names(mido.get_input_names, "input")
+            out_ok = bool(self._find_port(out_names, config.SEARCH_OUTPUT_PORT_NAME))
+            in_ok = bool(self._find_port(in_names, config.SEARCH_INPUT_PORT_NAME))
             if out_ok and in_ok:
                 break
             time.sleep(0.3)
@@ -125,7 +144,8 @@ class MidiHandler:
         """Open missing input/output MIDI ports. Returns True if connection state changed."""
         changed = False
         if not self.output_connected:
-            output_name = self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME)
+            out_names = self._safe_get_port_names(mido.get_output_names, "output")
+            output_name = self._find_port(out_names, config.SEARCH_OUTPUT_PORT_NAME)
             if output_name:
                 try:
                     with self._out_lock:
@@ -139,7 +159,8 @@ class MidiHandler:
                 print(f"[MIDI] output port containing '{config.SEARCH_OUTPUT_PORT_NAME}' not found")
 
         if not self.input_connected:
-            input_name = self._find_port(mido.get_input_names(), config.SEARCH_INPUT_PORT_NAME)
+            in_names = self._safe_get_port_names(mido.get_input_names, "input")
+            input_name = self._find_port(in_names, config.SEARCH_INPUT_PORT_NAME)
             if input_name:
                 try:
                     with self._in_lock:
@@ -162,7 +183,10 @@ class MidiHandler:
     def _reconnect_loop(self) -> None:
         while not self._stop_event.wait(config.MIDI_RECONNECT_INTERVAL):
             if not self.is_connected:
-                self._try_open_ports(log_missing=False)
+                try:
+                    self._try_open_ports(log_missing=False)
+                except Exception as exc:
+                    print(f"[MIDI] reconnect error: {exc}")
 
     def start(self, wait_output_timeout: float = config.LOOPMIDI_WAIT_TIMEOUT) -> bool:
         """Open MIDI input/output ports and start background action/reconnect workers."""
@@ -173,7 +197,8 @@ class MidiHandler:
 
         deadline = time.monotonic() + wait_output_timeout
         while time.monotonic() < deadline:
-            if self._find_port(mido.get_output_names(), config.SEARCH_OUTPUT_PORT_NAME):
+            out_names = self._safe_get_port_names(mido.get_output_names, "output")
+            if self._find_port(out_names, config.SEARCH_OUTPUT_PORT_NAME):
                 break
             time.sleep(0.3)
 
@@ -192,6 +217,7 @@ class MidiHandler:
             if self._cc20_below_timer:
                 self._cc20_below_timer.cancel()
                 self._cc20_below_timer = None
+            self._cc20_above_threshold = False
 
         with self._in_lock:
             if self._inport and not self._inport.closed:
@@ -200,6 +226,7 @@ class MidiHandler:
                 except Exception:
                     pass
             self._inport = None
+            self._input_port_name = None
 
         with self._out_lock:
             if self._outport and not self._outport.closed:
@@ -208,6 +235,7 @@ class MidiHandler:
                 except Exception:
                     pass
             self._outport = None
+            self._output_port_name = None
         print("[MIDI] stopped")
 
     def send_cc(self, control: int, value: int, channel: int = 0) -> bool:
@@ -239,11 +267,12 @@ class MidiHandler:
         self.send_cc(30, convert_cc20_curve(cc_value, "A"))
         self.send_cc(31, convert_cc20_curve(cc_value, "B"))
 
+        send_high = False
         with self._timer_lock:
             if cc_value > self._cc20_threshold:
                 if not self._cc20_above_threshold:
                     self._cc20_above_threshold = True
-                    self.send_cc(33, 127)
+                    send_high = True
                 if self._cc20_below_timer:
                     self._cc20_below_timer.cancel()
                     self._cc20_below_timer = None
@@ -251,22 +280,31 @@ class MidiHandler:
                 self._cc20_above_threshold = False
                 if self._cc20_below_timer:
                     self._cc20_below_timer.cancel()
+                    self._cc20_below_timer = None
+
+                timer_holder: list[Optional[threading.Timer]] = [None]
 
                 def _send_zero() -> None:
-                    self.send_cc(33, 0)
                     with self._timer_lock:
+                        if self._stop_event.is_set() or self._cc20_below_timer is not timer_holder[0]:
+                            return
                         self._cc20_below_timer = None
+                    self.send_cc(33, 0)
 
                 timer = threading.Timer(self._cc20_timer_delay, _send_zero)
                 timer.daemon = True
-                timer.start()
+                timer_holder[0] = timer
                 self._cc20_below_timer = timer
+                timer.start()
+
+        if send_high:
+            self.send_cc(33, 127)
 
     def handle_cc_message(self, cc_number: int, cc_value: int, channel: int = 0) -> None:
         """Process an incoming CC message from MIDI Captain."""
         self._debug(f"[MIDI RX] ch={channel} CC#{cc_number} val={cc_value}")
 
-        # Pass-through to loopPYtoHX
+        # Pass-through to PYtoHSN
         self.send_cc(cc_number, cc_value, channel=channel)
 
         if cc_number == config.OUTPUT_LEVEL_CC:

@@ -4,16 +4,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
-from typing import Dict, Optional, Set
+from typing import Dict, Optional, Set, Tuple
 
 from aiohttp import WSMsgType, web
 
 import config
 from midi_handler import MidiHandler
-from songs_manager import SongsManager, sanitize_song_id
+from songs_manager import DEFAULT_SCROLL_SPEED, SongsManager, sanitize_song_id
 from window_manager import WindowManager
+
+STATIC_FILES: Tuple[Tuple[str, str], ...] = (
+    ("manifest.json", "application/manifest+json"),
+    ("sw.js", "application/javascript"),
+    ("icon.svg", "image/svg+xml"),
+    ("style.css", "text/css"),
+    ("app.js", "application/javascript"),
+    ("live_tab.js", "application/javascript"),
+    ("chord_renderer.js", "application/javascript"),
+    ("tuner_overlay.js", "application/javascript"),
+    ("remote_tab.js", "application/javascript"),
+)
+
+
+def _parse_norm_xy(data: dict) -> Optional[Tuple[float, float]]:
+    """Parse normalized pointer coordinates from a WebSocket payload, or None if invalid."""
+    raw_x = data.get("x", 0.5)
+    raw_y = data.get("y", 0.5)
+    if isinstance(raw_x, bool) or isinstance(raw_y, bool):
+        return None
+    try:
+        x = float(raw_x)
+        y = float(raw_y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
+
+
+def _is_valid_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
 class WebServer:
@@ -44,15 +77,10 @@ class WebServer:
 
     def _build_app(self) -> web.Application:
         app = web.Application()
-        app.router.add_get("/", self._handle_index)
-        app.router.add_get("/index.html", self._handle_index)
-        app.router.add_get("/manifest.json", self._handle_static_file("manifest.json", "application/manifest+json"))
-        app.router.add_get("/sw.js", self._handle_static_file("sw.js", "application/javascript"))
-        app.router.add_get("/icon.svg", self._handle_static_file("icon.svg", "image/svg+xml"))
-        app.router.add_get("/style.css", self._handle_static_file("style.css", "text/css"))
-        app.router.add_get("/app.js", self._handle_static_file("app.js", "application/javascript"))
-        app.router.add_get("/live_tab.js", self._handle_static_file("live_tab.js", "application/javascript"))
-        app.router.add_get("/remote_tab.js", self._handle_static_file("remote_tab.js", "application/javascript"))
+        app.router.add_get("/", self._handle_static_file("index.html", "text/html"))
+        app.router.add_get("/index.html", self._handle_static_file("index.html", "text/html"))
+        for filename, content_type in STATIC_FILES:
+            app.router.add_get(f"/{filename}", self._handle_static_file(filename, content_type))
 
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_get("/api/songs", self._handle_list_songs)
@@ -68,7 +96,7 @@ class WebServer:
         async def _handler(_request: web.Request) -> web.Response:
             path = os.path.join(self.web_dir, filename)
             if not os.path.isfile(path):
-                raise web.HTTPNotFound()
+                raise web.HTTPNotFound(text=f"{filename} not found")
             with open(path, "rb") as f:
                 data = f.read()
             return web.Response(
@@ -80,26 +108,10 @@ class WebServer:
 
         return _handler
 
-    async def _handle_index(self, _request: web.Request) -> web.Response:
-        path = os.path.join(self.web_dir, "index.html")
-        if not os.path.isfile(path):
-            raise web.HTTPNotFound(text="index.html not found")
-        with open(path, "rb") as f:
-            data = f.read()
-        return web.Response(
-            body=data,
-            content_type="text/html",
-            charset="utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
-
     async def _handle_status(self, _request: web.Request) -> web.Response:
-        audio_ok = self.window_manager.get_audio_status() if hasattr(self.window_manager, "get_audio_status") else False
-        stadium_running = (
-            self.window_manager.is_stadium_running()
-            if hasattr(self.window_manager, "is_stadium_running")
-            else bool(self.window_manager.get_window_size())
-        )
+        loop = asyncio.get_running_loop()
+        audio_ok = await loop.run_in_executor(None, self.window_manager.get_audio_status)
+        stadium_running = await loop.run_in_executor(None, self.window_manager.is_stadium_running)
         return web.json_response(
             {
                 "midi": self.midi_handler.get_status(),
@@ -123,11 +135,17 @@ class WebServer:
             return web.json_response({"error": "Song not found"}, status=404)
         return web.json_response({"song": song})
 
-    async def _handle_create_song(self, request: web.Request) -> web.Response:
+    async def _parse_json_object(self, request: web.Request) -> Optional[dict]:
         try:
             payload = await request.json()
         except Exception:
-            return web.json_response({"error": "Invalid JSON"}, status=400)
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    async def _handle_create_song(self, request: web.Request) -> web.Response:
+        payload = await self._parse_json_object(request)
+        if payload is None:
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
         title = str(payload.get("title") or "").strip()
         if not title:
             return web.json_response({"error": "title is required"}, status=400)
@@ -137,7 +155,7 @@ class WebServer:
                 song_id=str(raw_id) if raw_id else None,
                 title=title,
                 artist=str(payload.get("artist") or ""),
-                speed=payload.get("speed", 35),
+                speed=payload.get("speed", DEFAULT_SCROLL_SPEED),
                 body=str(payload.get("body") or ""),
             )
             return web.json_response({"song": song}, status=201)
@@ -147,11 +165,11 @@ class WebServer:
     async def _handle_update_song(self, request: web.Request) -> web.Response:
         try:
             song_id = sanitize_song_id(request.match_info["song_id"])
-            payload = await request.json()
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        except Exception:
-            return web.json_response({"error": "Invalid JSON"}, status=400)
+        payload = await self._parse_json_object(request)
+        if payload is None:
+            return web.json_response({"error": "Invalid JSON object"}, status=400)
 
         existing = self.songs_manager.get_song(song_id)
         if not existing:
@@ -161,8 +179,11 @@ class WebServer:
         artist = str(payload.get("artist", existing["artist"]))
         speed = payload.get("speed", existing["speed"])
         body = str(payload.get("body", existing["body"]))
-        song = self.songs_manager.save_song(song_id=song_id, title=title, artist=artist, speed=speed, body=body)
-        return web.json_response({"song": song})
+        try:
+            song = self.songs_manager.save_song(song_id=song_id, title=title, artist=artist, speed=speed, body=body)
+            return web.json_response({"song": song})
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
     async def _handle_delete_song(self, request: web.Request) -> web.Response:
         try:
@@ -182,36 +203,17 @@ class WebServer:
     def live_client_count(self) -> int:
         return sum(1 for tab in self._clients.values() if tab == "live")
 
-    def _is_tuner_open(self) -> bool:
-        return bool(
-            hasattr(self.window_manager, "is_tuner_open")
-            and self.window_manager.is_tuner_open()
-        )
-
-    def _get_tuner_rect_size(self) -> Optional[dict]:
-        if hasattr(self.window_manager, "get_tuner_rect_size"):
-            return self.window_manager.get_tuner_rect_size()
-        return None
-
-    def _get_remote_target_kind(self) -> str:
-        if hasattr(self.window_manager, "get_remote_target_kind"):
-            return self.window_manager.get_remote_target_kind() or "main"
-        return "main"
-
     def _update_stream_state(self) -> None:
-        if self.remote_client_count > 0 or (self.live_client_count > 0 and self._is_tuner_open()):
+        if self.remote_client_count > 0 or (self.live_client_count > 0 and self.window_manager.is_tuner_open()):
             self._stream_active_event.set()
         else:
             self._stream_active_event.clear()
 
-    def _build_state_payload(self) -> dict:
+    async def _build_state_payload(self) -> dict:
+        loop = asyncio.get_running_loop()
+        audio_ok = await loop.run_in_executor(None, self.window_manager.get_audio_status)
+        stadium_running = await loop.run_in_executor(None, self.window_manager.is_stadium_running)
         window_size = self.window_manager.get_window_size()
-        audio_ok = self.window_manager.get_audio_status() if hasattr(self.window_manager, "get_audio_status") else False
-        stadium_running = (
-            self.window_manager.is_stadium_running()
-            if hasattr(self.window_manager, "is_stadium_running")
-            else bool(window_size)
-        )
         return {
             "type": "state",
             "output_level": self.midi_handler.output_level,
@@ -221,9 +223,9 @@ class WebServer:
             "audio_ok": audio_ok,
             "stadium_running": stadium_running,
             "restarting": self._restarting,
-            "tuner_open": self._is_tuner_open(),
-            "tuner_size": self._get_tuner_rect_size(),
-            "remote_target": self._get_remote_target_kind(),
+            "tuner_open": bool(self.window_manager.is_tuner_open()),
+            "tuner_size": self.window_manager.get_tuner_rect_size(),
+            "remote_target": self.window_manager.get_remote_target_kind() or "main",
             "window": window_size,
         }
 
@@ -232,11 +234,17 @@ class WebServer:
         await self._broadcast_state(exclude=exclude)
 
     async def _send_state(self, ws: web.WebSocketResponse) -> None:
+        if ws.closed:
+            return
+        payload = await self._build_state_payload()
         if not ws.closed:
-            await ws.send_json(self._build_state_payload())
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
 
     async def _broadcast_state(self, exclude: Optional[web.WebSocketResponse] = None) -> None:
-        payload = self._build_state_payload()
+        payload = await self._build_state_payload()
         for client in list(self._clients.keys()):
             if client is exclude or client.closed:
                 continue
@@ -244,6 +252,95 @@ class WebServer:
                 await client.send_json(payload)
             except Exception:
                 pass
+
+    def _release_client_drag(self, ws: web.WebSocketResponse) -> None:
+        if ws in self._dragging_clients:
+            self._dragging_clients.discard(ws)
+            if not self._dragging_clients:
+                self.window_manager.release_if_pressed()
+
+    async def _dispatch_ws_message(self, ws: web.WebSocketResponse, data: dict) -> None:
+        loop = asyncio.get_running_loop()
+        msg_type = data.get("type")
+
+        if msg_type == "set_tab":
+            prev_tab = self._clients.get(ws)
+            tab = "remote" if data.get("tab") == "remote" else "live"
+            self._clients[ws] = tab
+            if tab == "remote":
+                await loop.run_in_executor(None, self.window_manager.activate_stadium)
+            elif prev_tab == "remote":
+                await loop.run_in_executor(None, self.window_manager.refresh_tuner_state)
+            if tab != "remote":
+                self._release_client_drag(ws)
+            self._update_stream_state()
+            await self._send_state(ws)
+
+        elif msg_type == "output_level":
+            val = data.get("value")
+            if _is_valid_number(val):
+                self.midi_handler.send_output_level(int(val))
+                await self._broadcast_state(exclude=ws)
+
+        elif msg_type == "pointer_down":
+            coords = _parse_norm_xy(data)
+            if coords is None:
+                return
+            x, y = coords
+            target = "tuner" if data.get("target") == "tuner" else "remote"
+            self._dragging_clients.add(ws)
+            if target == "tuner":
+                self.window_manager.pointer_down(x, y, target="tuner")
+            else:
+                self.window_manager.pointer_down(x, y)
+
+        elif msg_type == "pointer_move":
+            if ws in self._dragging_clients:
+                coords = _parse_norm_xy(data)
+                if coords is not None:
+                    self.window_manager.pointer_move(*coords)
+
+        elif msg_type == "pointer_up":
+            coords = _parse_norm_xy(data)
+            self._dragging_clients.discard(ws)
+            if coords is not None:
+                self.window_manager.pointer_up(*coords)
+            elif not self._dragging_clients:
+                self.window_manager.release_if_pressed()
+
+        elif msg_type == "right_click":
+            coords = _parse_norm_xy(data)
+            if coords is not None:
+                self._dragging_clients.discard(ws)
+                self.window_manager.right_click_normalized(*coords)
+
+        elif msg_type == "shift_click":
+            coords = _parse_norm_xy(data)
+            if coords is not None:
+                self._dragging_clients.discard(ws)
+                self.window_manager.shift_click_normalized(*coords)
+
+        elif msg_type == "open_effect_browser":
+            self._dragging_clients.discard(ws)
+            await loop.run_in_executor(None, self.window_manager.open_effect_browser)
+
+        elif msg_type == "toggle_tuner":
+            await loop.run_in_executor(None, self.window_manager.toggle_tuner)
+            await self.broadcast_state()
+
+        elif msg_type == "align_window":
+            await loop.run_in_executor(None, self.window_manager.align_stadium_window)
+            await self._send_state(ws)
+
+        elif msg_type == "restart_stadium":
+            if not self._restarting:
+                self._restarting = True
+                await self._broadcast_state()
+                try:
+                    await loop.run_in_executor(None, self.window_manager.restart_stadium)
+                finally:
+                    self._restarting = False
+                    await self.broadcast_state()
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20.0)
@@ -261,95 +358,10 @@ class WebServer:
                     data = json.loads(msg.data)
                 except json.JSONDecodeError:
                     continue
-
-                msg_type = data.get("type")
-                if msg_type == "set_tab":
-                    prev_tab = self._clients.get(ws)
-                    tab = "remote" if data.get("tab") == "remote" else "live"
-                    self._clients[ws] = tab
-                    if tab == "remote" and hasattr(self.window_manager, "activate_stadium"):
-                        self.window_manager.activate_stadium()
-                    if tab == "live" and prev_tab == "remote" and hasattr(self.window_manager, "refresh_tuner_state"):
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(None, self.window_manager.refresh_tuner_state)
-                    if tab != "remote" and ws in self._dragging_clients:
-                        self._dragging_clients.discard(ws)
-                        self.window_manager.release_if_pressed()
-                    self._update_stream_state()
-                    await self._send_state(ws)
-
-                elif msg_type == "output_level":
-                    val = data.get("value")
-                    if isinstance(val, (int, float)):
-                        self.midi_handler.send_output_level(int(val))
-                        await self._broadcast_state(exclude=ws)
-
-                elif msg_type == "pointer_down":
-                    x = float(data.get("x", 0.5))
-                    y = float(data.get("y", 0.5))
-                    target = "tuner" if data.get("target") == "tuner" else "remote"
-                    self._dragging_clients.add(ws)
-                    if target == "tuner":
-                        self.window_manager.pointer_down(x, y, target="tuner")
-                    else:
-                        self.window_manager.pointer_down(x, y)
-
-                elif msg_type == "pointer_move":
-                    if ws in self._dragging_clients:
-                        x = float(data.get("x", 0.5))
-                        y = float(data.get("y", 0.5))
-                        self.window_manager.pointer_move(x, y)
-
-                elif msg_type == "pointer_up":
-                    x = float(data.get("x", 0.5))
-                    y = float(data.get("y", 0.5))
-                    self._dragging_clients.discard(ws)
-                    self.window_manager.pointer_up(x, y)
-
-                elif msg_type == "right_click":
-                    x = float(data.get("x", 0.5))
-                    y = float(data.get("y", 0.5))
-                    self._dragging_clients.discard(ws)
-                    self.window_manager.right_click_normalized(x, y)
-
-                elif msg_type == "shift_click":
-                    x = float(data.get("x", 0.5))
-                    y = float(data.get("y", 0.5))
-                    self._dragging_clients.discard(ws)
-                    if hasattr(self.window_manager, "shift_click_normalized"):
-                        self.window_manager.shift_click_normalized(x, y)
-
-                elif msg_type == "open_effect_browser":
-                    self._dragging_clients.discard(ws)
-                    if hasattr(self.window_manager, "open_effect_browser"):
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(None, self.window_manager.open_effect_browser)
-
-                elif msg_type == "toggle_tuner":
-                    if hasattr(self.window_manager, "toggle_tuner"):
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(None, self.window_manager.toggle_tuner)
-                    self._update_stream_state()
-                    await self._broadcast_state()
-
-                elif msg_type == "align_window":
-                    self.window_manager.align_stadium_window()
-                    await self._send_state(ws)
-
-                elif msg_type == "restart_stadium":
-                    if not self._restarting and hasattr(self.window_manager, "restart_stadium"):
-                        self._restarting = True
-                        await self._broadcast_state()
-                        loop = asyncio.get_running_loop()
-                        try:
-                            await loop.run_in_executor(None, self.window_manager.restart_stadium)
-                        finally:
-                            self._restarting = False
-                            await self._broadcast_state()
+                if isinstance(data, dict):
+                    await self._dispatch_ws_message(ws, data)
         finally:
-            if ws in self._dragging_clients:
-                self._dragging_clients.discard(ws)
-                self.window_manager.release_if_pressed()
+            self._release_client_drag(ws)
             self._clients.pop(ws, None)
             self._update_stream_state()
 
@@ -376,7 +388,7 @@ class WebServer:
             remote_targets = [ws for ws, tab in list(self._clients.items()) if tab == "remote" and not ws.closed]
             tuner_targets = (
                 [ws for ws, tab in list(self._clients.items()) if tab == "live" and not ws.closed]
-                if self._is_tuner_open() and hasattr(self.window_manager, "capture_tuner_jpeg")
+                if self.window_manager.is_tuner_open()
                 else []
             )
             if not remote_targets and not tuner_targets:
@@ -385,8 +397,12 @@ class WebServer:
 
             send_coros = []
             if remote_targets:
-                jpeg_bytes = await loop.run_in_executor(None, self.window_manager.capture_jpeg)
-                target_kind = self._get_remote_target_kind()
+                jpeg_bytes: Optional[bytes] = None
+                try:
+                    jpeg_bytes = await loop.run_in_executor(None, self.window_manager.capture_jpeg)
+                except Exception as exc:
+                    print(f"[Stream] remote capture error: {exc}")
+                target_kind = self.window_manager.get_remote_target_kind() or "main"
                 if target_kind != self._last_remote_target:
                     self._last_remote_target = target_kind
                     await self._broadcast_state()
@@ -398,7 +414,11 @@ class WebServer:
                         send_coros.append(_send_one(ws, jpeg_bytes))
 
             if tuner_targets:
-                tuner_bytes = await loop.run_in_executor(None, self.window_manager.capture_tuner_jpeg)
+                tuner_bytes: Optional[bytes] = None
+                try:
+                    tuner_bytes = await loop.run_in_executor(None, self.window_manager.capture_tuner_jpeg)
+                except Exception as exc:
+                    print(f"[Stream] tuner capture error: {exc}")
                 if tuner_bytes:
                     for ws in tuner_targets:
                         if ws in in_flight:

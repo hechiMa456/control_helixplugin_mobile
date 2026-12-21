@@ -86,6 +86,46 @@ class TestMidiHandler(unittest.TestCase):
         self.assertFalse(status["input_connected"])
         self.assertTrue(status["output_connected"])
 
+    def test_stop_clears_port_names_and_cancels_cc20_timer(self) -> None:
+        handler = MidiHandler()
+        fake_out = FakeMidiOut()
+        handler._outport = fake_out
+        handler._output_port_name = "PYtoHSN"
+        handler._input_port_name = "Midi Captain"
+        handler._cc20_threshold = 5
+        handler._cc20_timer_delay = 0.08
+
+        handler.handle_cc_message(20, 50)
+        fake_out.messages.clear()
+        handler.handle_cc_message(20, 2)
+        handler.stop()
+        time.sleep(0.15)
+
+        self.assertNotIn((0, 33, 0), fake_out.messages)
+        status = handler.get_status()
+        self.assertIsNone(status["input_port"])
+        self.assertIsNone(status["output_port"])
+
+    def test_safe_port_enumeration_handles_errors(self) -> None:
+        from unittest.mock import patch
+
+        handler = MidiHandler()
+        with (
+            patch("midi_handler.mido.get_output_names", side_effect=OSError("boom")),
+            patch("midi_handler.mido.get_input_names", side_effect=RuntimeError("boom")),
+        ):
+            self.assertEqual(handler.wait_for_ports(timeout=0.05), (False, False))
+            self.assertFalse(handler._try_open_ports(log_missing=False))
+
+    def test_connected_properties_safe_when_none_or_closed(self) -> None:
+        handler = MidiHandler()
+        self.assertFalse(handler.input_connected)
+        self.assertFalse(handler.output_connected)
+        closed_out = FakeMidiOut()
+        closed_out.close()
+        handler._outport = closed_out
+        self.assertFalse(handler.output_connected)
+
 
 if __name__ == "__main__":
     unittest.main()

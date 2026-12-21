@@ -1,0 +1,1 @@
+"""Modular helpers backing WindowManager."""

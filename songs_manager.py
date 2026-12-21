@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -11,19 +13,18 @@ DEFAULT_SCROLL_SPEED = 10.0
 MIN_SCROLL_SPEED = 5.0
 MAX_SCROLL_SPEED = 20.0
 
-SAMPLE_SONG_CONTENT = """@title: サンプル曲 (Tap to Scroll)
+SAMPLE_SONG_CONTENT = """@title: サンプル曲 (ChordWiki形式)
 @artist: Demo
 @speed: 10
 
-# [Am] 形式（インライン）
-[Am]静かな夜に [G]響く[C]メロディ
-[F]画面タップだけで [G]スクロール[C]開始
+# セクションコメント（# 行）
+{ci:Intro / Bass out}
+[Am]静かな夜に [G]響く[C]メロディ [|] [F]画面タップで [G]スクロール[C]開始
 
-# コード行 + 歌詞行（U-フレット等コピペ形式）
-Am        G         C
-指先ひとつで ステージを操る
-F         G         C
-もう一回タップで すぐに停止
+{soc}
+[F]サビは {soc}〜{eoc} で枠表示
+[C]もう一回タップで [G]すぐに[C]停止
+{eoc}
 """
 
 
@@ -39,9 +40,13 @@ def sanitize_song_id(raw_id: str) -> str:
 
 
 def _clamp_speed(speed: object) -> float:
+    if isinstance(speed, bool):
+        return DEFAULT_SCROLL_SPEED
     try:
         val = float(speed)
     except (TypeError, ValueError):
+        return DEFAULT_SCROLL_SPEED
+    if not math.isfinite(val):
         return DEFAULT_SCROLL_SPEED
     return round(max(MIN_SCROLL_SPEED, min(MAX_SCROLL_SPEED, val)), 1)
 
@@ -104,16 +109,18 @@ class SongsManager:
 
     def __init__(self, songs_dir: str) -> None:
         self.songs_dir = os.path.abspath(songs_dir)
+        self._io_lock = threading.Lock()
         os.makedirs(self.songs_dir, exist_ok=True)
         self.ensure_default_song()
 
     def ensure_default_song(self) -> None:
         """Create a starter sample song if the songs directory is empty."""
-        existing = [f for f in os.listdir(self.songs_dir) if f.lower().endswith(".txt")]
-        if not existing:
-            path = os.path.join(self.songs_dir, "01_sample.txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(SAMPLE_SONG_CONTENT)
+        with self._io_lock:
+            existing = [f for f in os.listdir(self.songs_dir) if f.lower().endswith(".txt")]
+            if not existing:
+                path = os.path.join(self.songs_dir, "01_sample.txt")
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(SAMPLE_SONG_CONTENT)
 
     def _path_for_id(self, song_id: str) -> str:
         safe_id = sanitize_song_id(song_id)
@@ -142,7 +149,8 @@ class SongsManager:
                         "updated_at": os.path.getmtime(full_path),
                     }
                 )
-            except Exception:
+            except Exception as exc:
+                print(f"[Songs] skipped unreadable file '{entry}': {exc}")
                 continue
         items.sort(key=lambda item: str(item["title"]).lower())
         return items
@@ -177,15 +185,25 @@ class SongsManager:
         path = self._path_for_id(safe_id)
         tmp_path = f"{path}.tmp"
         content = serialize_song_text(title=title, artist=artist, speed=speed, body=body)
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
-        os.replace(tmp_path, path)
+        with self._io_lock:
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                os.replace(tmp_path, path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
         return self.get_song(safe_id)  # type: ignore[return-value]
 
     def delete_song(self, song_id: str) -> bool:
         """Delete a song file by id."""
         path = self._path_for_id(song_id)
-        if not os.path.isfile(path):
-            return False
-        os.remove(path)
-        return True
+        with self._io_lock:
+            if not os.path.isfile(path):
+                return False
+            os.remove(path)
+            return True

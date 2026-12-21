@@ -5,7 +5,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from songs_manager import SongsManager, sanitize_song_id
+from songs_manager import (
+    DEFAULT_SCROLL_SPEED,
+    SAMPLE_SONG_CONTENT,
+    SongsManager,
+    _clamp_speed,
+    sanitize_song_id,
+)
 
 
 class TestSongsManager(unittest.TestCase):
@@ -14,6 +20,27 @@ class TestSongsManager(unittest.TestCase):
             sanitize_song_id("..")
         with self.assertRaises(ValueError):
             sanitize_song_id("   ")
+
+    def test_sample_song_is_pure_chordwiki_and_lf(self) -> None:
+        self.assertNotIn("U-フレット", SAMPLE_SONG_CONTENT)
+        self.assertIn("[|]", SAMPLE_SONG_CONTENT)
+        self.assertIn("{ci:", SAMPLE_SONG_CONTENT)
+        self.assertIn("{soc}", SAMPLE_SONG_CONTENT)
+        self.assertIn("{eoc}", SAMPLE_SONG_CONTENT)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            SongsManager(tmpdir)
+            sample_path = os.path.join(tmpdir, "01_sample.txt")
+            with open(sample_path, "rb") as f:
+                raw = f.read()
+            self.assertNotIn(b"\r\n", raw)
+
+    def test_clamp_speed_rejects_bool_nan_and_inf(self) -> None:
+        self.assertEqual(_clamp_speed(True), DEFAULT_SCROLL_SPEED)
+        self.assertEqual(_clamp_speed(False), DEFAULT_SCROLL_SPEED)
+        self.assertEqual(_clamp_speed("nan"), DEFAULT_SCROLL_SPEED)
+        self.assertEqual(_clamp_speed("inf"), DEFAULT_SCROLL_SPEED)
+        self.assertEqual(_clamp_speed("invalid"), DEFAULT_SCROLL_SPEED)
 
     def test_crud_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

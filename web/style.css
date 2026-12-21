@@ -1,19 +1,34 @@
+/* 1. Design Tokens & Reset */
 :root {
   color-scheme: dark;
   --bg: #0b0d12;
   --nav-bg: #07090e;
   --subbar-bg: #0d111a;
+  --subbar-border: #1a2030;
+  --editor-bg: #0d1017;
+  --stage-bg: #05070a;
   --surface: #141823;
   --toolbar-bg: #1a2133;
   --surface-2: #222b40;
+  --tab-inactive-bg: #0f131d;
+  --tab-inactive-border: #1c2436;
   --border: #2a3247;
   --border-strong: #374563;
   --text: #f1f5f9;
   --muted: #94a3b8;
   --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.18);
   --chord: #fbbf24;
+  --chord-soft: rgba(251, 191, 36, 0.2);
+  --chord-text-soft: #fde68a;
   --ok: #22c55e;
-  --danger: #ef4444;
+  --danger-border: rgba(239, 68, 68, 0.45);
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --danger-text: #fca5a5;
+  --dark-ink: #04101c;
+  --toolbar-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 * {
@@ -30,12 +45,13 @@ html, body {
   overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+  font-family: var(--font-sans);
   user-select: none;
   -webkit-user-select: none;
   touch-action: manipulation;
 }
 
+/* 2. App Shell & Top Navigation */
 #app {
   display: flex;
   flex-direction: column;
@@ -43,7 +59,6 @@ html, body {
   height: 100%;
 }
 
-/* Top Navigation (Folder-tab hierarchy) */
 .top-nav {
   display: flex;
   align-items: flex-end;
@@ -62,10 +77,10 @@ html, body {
 
 .tab-btn {
   padding: 8px 16px 9px 16px;
-  border: 1px solid #1c2436;
+  border: 1px solid var(--tab-inactive-border);
   border-bottom: none;
   border-radius: 10px 10px 0 0;
-  background: #0f131d;
+  background: var(--tab-inactive-bg);
   color: var(--muted);
   font-size: 14px;
   font-weight: 700;
@@ -105,11 +120,10 @@ html, body {
 }
 
 .status-dot.offline {
-  color: var(--danger);
-  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
+  border-color: var(--danger-border);
 }
 
-/* Tab Panels */
 .tab-panel {
   display: none;
   flex: 1;
@@ -121,8 +135,9 @@ html, body {
   display: flex;
 }
 
-/* Live Tab */
-.live-toolbar {
+/* 3. Shared Buttons & Toolbars */
+.live-toolbar,
+.remote-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -131,12 +146,58 @@ html, body {
   background: var(--toolbar-bg);
   border-top: 1px solid var(--border-strong);
   border-bottom: 1px solid var(--border-strong);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--toolbar-shadow);
   flex-shrink: 0;
   position: relative;
   z-index: 1;
 }
 
+.mini-btn {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini-btn.accent {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mini-btn.armed {
+  background: rgba(251, 191, 36, 0.26);
+  border-color: var(--chord);
+  color: var(--chord-text-soft);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.45);
+}
+
+.mini-btn.danger-outline {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: var(--danger-text);
+}
+
+.mini-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.primary-btn {
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--dark-ink);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* 4. Live Tab: Toolbar & Status Bar */
 .tuner-btn {
   display: inline-flex;
   align-items: center;
@@ -189,10 +250,6 @@ html, body {
   font-weight: 600;
 }
 
-.song-select-btn.hidden {
-  display: none;
-}
-
 .toolbar-meta-inputs {
   display: flex;
   align-items: center;
@@ -205,10 +262,6 @@ html, body {
   .toolbar-meta-inputs {
     flex: 1 0 100%;
   }
-}
-
-.toolbar-meta-inputs.hidden {
-  display: none;
 }
 
 #current-song-title {
@@ -232,38 +285,15 @@ html, body {
   color: var(--muted);
 }
 
-.mini-btn {
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
+.mode-toggle-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
-.mini-btn.accent {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.mini-btn.armed {
-  background: rgba(251, 191, 36, 0.26);
+.mode-toggle-btn.active {
+  background: var(--chord-soft);
   border-color: var(--chord);
-  color: #fde68a;
-  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.45);
-}
-
-.mini-btn.danger-outline {
-  border-color: rgba(239, 68, 68, 0.55);
-  color: #fca5a5;
-}
-
-.mini-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
+  color: var(--chord-text-soft);
 }
 
 .scroll-status-bar {
@@ -275,7 +305,7 @@ html, body {
   font-size: 11px;
   color: var(--muted);
   background: var(--subbar-bg);
-  border-bottom: 1px solid #1a2030;
+  border-bottom: 1px solid var(--subbar-border);
   flex-shrink: 0;
   text-align: center;
 }
@@ -296,17 +326,7 @@ html, body {
   white-space: nowrap;
 }
 
-.mode-toggle-btn {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.mode-toggle-btn.active {
-  background: rgba(251, 191, 36, 0.2);
-  border-color: var(--chord);
-  color: #fde68a;
-}
-
+/* 5. Live Tab: ChordWiki Lyrics View */
 .lyrics-viewport {
   flex: 1;
   min-height: 0;
@@ -315,10 +335,6 @@ html, body {
   padding: 18px 8px 48px 8px;
   touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
-}
-
-.lyrics-viewport.hidden {
-  display: none;
 }
 
 .lyrics-content {
@@ -412,7 +428,7 @@ html, body {
   left: 0;
   bottom: 18px;
   color: var(--chord);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 800;
   font-style: normal;
@@ -439,7 +455,7 @@ html, body {
 
 .bar-line {
   display: inline-block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   color: rgba(56, 189, 248, 0.78);
   font-weight: 700;
   padding: 0 2px;
@@ -447,7 +463,7 @@ html, body {
 }
 
 .rhythm-mark {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   color: rgba(148, 163, 184, 0.72);
   font-size: 0.9em;
   letter-spacing: 0.01em;
@@ -458,7 +474,7 @@ html, body {
   bottom: 17px;
 }
 
-/* Inline ChordWiki Editor */
+/* 6. Live Tab: Inline ChordWiki Editor */
 .lyrics-editor-panel {
   flex: 1;
   min-height: 0;
@@ -469,16 +485,12 @@ html, body {
   background: var(--bg);
 }
 
-.lyrics-editor-panel.hidden {
-  display: none;
-}
-
 .editor-input {
   width: 0;
   min-width: 0;
   height: 33px;
   padding: 5px 9px;
-  background: #0d1017;
+  background: var(--editor-bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -492,8 +504,8 @@ html, body {
 
 .editor-input:-webkit-autofill,
 .editor-input:-webkit-autofill:focus {
-  -webkit-box-shadow: 0 0 0 1000px #0d1017 inset;
-  box-shadow: 0 0 0 1000px #0d1017 inset;
+  -webkit-box-shadow: 0 0 0 1000px var(--editor-bg) inset;
+  box-shadow: 0 0 0 1000px var(--editor-bg) inset;
   -webkit-text-fill-color: var(--text);
 }
 
@@ -509,12 +521,8 @@ html, body {
 .editor-status {
   flex-shrink: 0;
   font-size: 12px;
-  color: #fca5a5;
+  color: var(--danger-text);
   padding: 2px 4px;
-}
-
-.editor-status.hidden {
-  display: none;
 }
 
 .editor-textarea {
@@ -523,13 +531,13 @@ html, body {
   width: 100%;
   resize: none;
   padding: 10px;
-  background: #0d1017;
+  background: var(--editor-bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
   font-size: 14px;
   line-height: 1.55;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   user-select: text;
   -webkit-user-select: text;
   touch-action: pan-y;
@@ -541,11 +549,11 @@ html, body {
   border-color: var(--accent);
 }
 
+/* 7. Live Tab: Compact Single-Row Output Level Footer */
 #tab-live.editing .output-footer {
   display: none;
 }
 
-/* Compact single-row Output Level Footer */
 .output-footer {
   flex-shrink: 0;
   display: flex;
@@ -594,22 +602,7 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Remote Tab */
-.remote-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 8px 10px;
-  background: var(--toolbar-bg);
-  border-top: 1px solid var(--border-strong);
-  border-bottom: 1px solid var(--border-strong);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-  flex-shrink: 0;
-  position: relative;
-  z-index: 1;
-}
-
+/* 8. Remote Tab */
 .tool-group {
   display: flex;
   gap: 5px;
@@ -631,72 +624,11 @@ html, body {
   white-space: nowrap;
 }
 
-/* Live Tuner Overlay */
-.tuner-modal-card {
-  max-width: 96vw;
-  width: 100%;
-  background: #0b0d12;
-  border-color: var(--border-strong);
-}
-
-.tuner-stage {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  max-height: 70vh;
-  background: #0b0d12;
-  overflow: hidden;
-  touch-action: none;
-}
-
-#tuner-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  touch-action: none;
-}
-
-.zoom-btn {
-  padding: 7px 9px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.zoom-btn.active {
-  background: var(--accent);
-  color: #04101c;
-  border-color: var(--accent);
-}
-
-.mode-btn {
-  padding: 7px 12px;
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 700;
-  border: 1px solid var(--border);
-}
-
-.mode-btn.control-mode {
-  background: rgba(34, 197, 94, 0.18);
-  border-color: var(--ok);
-  color: #86efac;
-}
-
-.mode-btn.pan-mode {
-  background: rgba(251, 191, 36, 0.2);
-  border-color: var(--chord);
-  color: #fde68a;
-}
-
 .remote-stage {
   position: relative;
   flex: 1;
   min-height: 0;
-  background: #05070a;
+  background: var(--stage-bg);
   overflow: hidden;
   touch-action: none;
 }
@@ -719,11 +651,7 @@ html, body {
   pointer-events: none;
 }
 
-.remote-placeholder.hidden {
-  display: none;
-}
-
-/* Modal */
+/* 9. Modals (Tuner Overlay & Song List) */
 .modal {
   position: fixed;
   inset: 0;
@@ -733,10 +661,6 @@ html, body {
   justify-content: center;
   padding: 12px;
   z-index: 100;
-}
-
-.modal.hidden {
-  display: none;
 }
 
 .modal-card {
@@ -772,13 +696,33 @@ html, body {
   gap: 10px;
 }
 
-.modal-body.hidden {
-  display: none;
-}
-
 .modal-actions-top {
   display: flex;
   gap: 8px;
+}
+
+.tuner-modal-card {
+  max-width: 96vw;
+  width: 100%;
+  background: var(--bg);
+  border-color: var(--border-strong);
+}
+
+.tuner-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  max-height: 70vh;
+  background: var(--bg);
+  overflow: hidden;
+  touch-action: none;
+}
+
+#tuner-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
 }
 
 .song-list {
@@ -831,36 +775,15 @@ html, body {
   flex-shrink: 0;
   padding: 6px 10px;
   border-radius: 6px;
-  border: 1px solid rgba(239, 68, 68, 0.45);
-  background: rgba(239, 68, 68, 0.14);
-  color: #fca5a5;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
 }
 
-.primary-btn, .secondary-btn, .danger-btn {
-  padding: 9px 14px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  font-size: 13px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.primary-btn {
-  background: var(--accent);
-  color: #04101c;
-}
-
-.secondary-btn {
-  background: var(--surface-2);
-  color: var(--text);
-  border-color: var(--border);
-}
-
-.danger-btn {
-  background: rgba(239, 68, 68, 0.16);
-  color: #fca5a5;
-  border-color: var(--danger);
+/* 10. Utilities */
+.hidden {
+  display: none;
 }

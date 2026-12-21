@@ -362,6 +362,10 @@ export function initRemoteTab({
     decoding = true;
     try {
       const bmp = await createImageBitmap(blob);
+      if (!isActive) {
+        bmp.close();
+        return;
+      }
       if (latestBitmap) {
         latestBitmap.close();
       }

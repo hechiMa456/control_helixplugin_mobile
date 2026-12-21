@@ -48,10 +48,13 @@ const HOLD_DELAY_MS = 350;
 const HOLD_INTERVAL_SLOW_MS = 90;
 const HOLD_INTERVAL_FAST_MS = 45;
 const HOLD_FAST_AFTER_TICKS = 8;
+const OUTPUT_SEND_THROTTLE_MS = 35;
 
 let ws = null;
+let reconnectTimer = null;
 let currentTab = "live";
 let currentOutputLevel = 100;
+let lastSentOutputLevel = null;
 let isHoldingOutput = false;
 let outputHoldDelayTimer = null;
 let outputHoldRepeatTimer = null;
@@ -62,7 +65,9 @@ let pendingLevelTimer = null;
 function sendJson(payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
+    return true;
   }
+  return false;
 }
 
 const liveTab = initLiveTab({
@@ -91,7 +96,7 @@ function setActiveTab(tab) {
   tabRemotePanel.classList.toggle("active", isRemote);
 
   if (isRemote) {
-    stopOutputHold();
+    stopOutputHold({ flush: false });
     liveTab.stopAutoScroll();
     liveTab.setTunerOpen(false);
     remoteTab.onActivate();
@@ -121,33 +126,48 @@ function setOutputLevelUi(val) {
   if (btnOutputUp) btnOutputUp.disabled = currentOutputLevel >= MAX_OUTPUT_LEVEL;
 }
 
+function clearPendingLevelTimer() {
+  if (pendingLevelTimer) {
+    clearTimeout(pendingLevelTimer);
+    pendingLevelTimer = null;
+  }
+}
+
 function sendOutputLevel(val, immediate = false) {
   const level = clampOutputLevel(val);
   setOutputLevelUi(level);
 
+  // Skip duplicate send when value already matches the last transmitted level
+  if (level === lastSentOutputLevel) {
+    clearPendingLevelTimer();
+    return;
+  }
+
   const now = performance.now();
-  if (immediate || now - lastLevelSentAt >= 35) {
-    lastLevelSentAt = now;
-    if (pendingLevelTimer) {
-      clearTimeout(pendingLevelTimer);
-      pendingLevelTimer = null;
+  if (immediate || now - lastLevelSentAt >= OUTPUT_SEND_THROTTLE_MS) {
+    clearPendingLevelTimer();
+    if (sendJson({ type: "output_level", value: level })) {
+      lastLevelSentAt = now;
+      lastSentOutputLevel = level;
     }
-    sendJson({ type: "output_level", value: level });
   } else if (!pendingLevelTimer) {
     pendingLevelTimer = setTimeout(() => {
       pendingLevelTimer = null;
-      lastLevelSentAt = performance.now();
-      sendJson({ type: "output_level", value: currentOutputLevel });
-    }, 35);
+      if (currentOutputLevel === lastSentOutputLevel) return;
+      if (sendJson({ type: "output_level", value: currentOutputLevel })) {
+        lastLevelSentAt = performance.now();
+        lastSentOutputLevel = currentOutputLevel;
+      }
+    }, OUTPUT_SEND_THROTTLE_MS);
   }
 }
 
-function stepOutputLevel(delta) {
+function stepOutputLevel(delta, { immediate = false } = {}) {
   const next = clampOutputLevel(currentOutputLevel + delta);
   if (next === currentOutputLevel) {
     return false;
   }
-  sendOutputLevel(next, false);
+  sendOutputLevel(next, immediate);
   return true;
 }
 
@@ -165,6 +185,8 @@ function stopOutputHold({ flush = false } = {}) {
   }
   if (flush && wasHolding) {
     sendOutputLevel(currentOutputLevel, true);
+  } else if (!flush) {
+    clearPendingLevelTimer();
   }
 }
 
@@ -217,9 +239,7 @@ function bindOutputStepButton(btn, delta) {
   // Keyboard activation (Enter / Space)
   btn.addEventListener("click", (e) => {
     if (e.detail !== 0 || btn.disabled) return;
-    if (stepOutputLevel(delta)) {
-      sendOutputLevel(currentOutputLevel, true);
-    }
+    stepOutputLevel(delta, { immediate: true });
   });
 }
 
@@ -227,9 +247,18 @@ bindOutputStepButton(btnOutputDown, -1);
 bindOutputStepButton(btnOutputUp, 1);
 
 window.addEventListener("blur", () => stopOutputHold({ flush: true }));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopOutputHold({ flush: true });
+  }
+});
 setOutputLevelUi(currentOutputLevel);
 
 function connectWebSocket() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/ws`;
   ws = new WebSocket(url);
@@ -260,8 +289,9 @@ function connectWebSocket() {
           if (typeof data.tuner_open === "boolean") {
             liveTab.setTunerOpen(currentTab === "live" && data.tuner_open);
           }
-          if (!isHoldingOutput && typeof data.output_level === "number") {
+          if (!isHoldingOutput && !pendingLevelTimer && typeof data.output_level === "number") {
             setOutputLevelUi(data.output_level);
+            lastSentOutputLevel = currentOutputLevel;
           }
           if (data.window) {
             remoteTab.setSourceSize(data.window.width, data.window.height);
@@ -283,14 +313,17 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
-    stopOutputHold();
+    stopOutputHold({ flush: false });
+    lastSentOutputLevel = null;
     setBadge(wsBadge, false);
     setBadge(midiInBadge, false);
     setBadge(midiOutBadge, false);
     setBadge(audioBadge, false);
     remoteTab.setRestarting(false);
     liveTab.setTunerOpen(false);
-    setTimeout(connectWebSocket, 1200);
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(connectWebSocket, 1200);
+    }
   };
 
   ws.onerror = () => {

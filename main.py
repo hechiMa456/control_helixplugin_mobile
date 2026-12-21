@@ -97,19 +97,37 @@ async def async_main() -> None:
     songs_manager = SongsManager(config.SONGS_DIR)
 
     loop = asyncio.get_running_loop()
+    shutting_down = False
+    bg_tasks: set[asyncio.Task] = set()
+    web_server_ref: list[WebServer] = []
 
     def _trigger_tuner() -> None:
         if not window_manager.toggle_tuner():
             if not window_manager.is_stadium_running():
                 print("[Tuner] SAVIHost window not ready for tuner toggle")
 
-    web_server_ref: list[WebServer] = []
+    def _schedule_broadcast() -> None:
+        if shutting_down or not web_server_ref or loop.is_closed():
+            return
+        task = asyncio.create_task(web_server_ref[0].broadcast_state())
+        bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    print(f"[Web] broadcast_state error: {exc}")
+
+        task.add_done_callback(_done)
 
     def _on_status_change() -> None:
-        if web_server_ref:
-            loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(web_server_ref[0].broadcast_state())
-            )
+        if shutting_down or not web_server_ref or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(_schedule_broadcast)
+        except RuntimeError:
+            pass
 
     window_manager.set_tuner_state_callback(_on_status_change)
 
@@ -156,19 +174,29 @@ async def async_main() -> None:
     stop_event = asyncio.Event()
 
     def _request_stop(*_args: object) -> None:
-        stop_event.set()
+        if not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            signal.signal(sig, lambda *_a: loop.call_soon_threadsafe(_request_stop))
+            signal.signal(sig, _request_stop)
         except (ValueError, OSError):
             pass
 
     try:
         await stop_event.wait()
     finally:
-        await web_server.stop()
+        shutting_down = True
+        window_manager.set_tuner_state_callback(None)
         midi_handler.stop()
+        for task in list(bg_tasks):
+            task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        await web_server.stop()
 
 
 def main() -> None:
@@ -178,11 +206,12 @@ def main() -> None:
         asyncio.run(async_main())
     except KeyboardInterrupt:
         pass
-    print("ControlGUI V0.0 stopped.")
-    if hasattr(sys.stdout, "flush"):
-        sys.stdout.flush()
-    if hasattr(sys.stderr, "flush"):
-        sys.stderr.flush()
+    finally:
+        print("ControlGUI V0.0 stopped.")
+        if hasattr(sys.stdout, "flush"):
+            sys.stdout.flush()
+        if hasattr(sys.stderr, "flush"):
+            sys.stderr.flush()
 
 
 if __name__ == "__main__":

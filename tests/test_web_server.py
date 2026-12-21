@@ -9,8 +9,8 @@ from aiohttp.test_utils import AioHTTPTestCase
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from midi_handler import MidiHandler
-from songs_manager import SongsManager
-from web_server import WebServer
+from songs_manager import DEFAULT_SCROLL_SPEED, SongsManager
+from web_server import STATIC_FILES, WebServer
 
 
 class FakeWindowManager:
@@ -207,6 +207,59 @@ class TestWebServer(AioHTTPTestCase):
             await asyncio.sleep(0.1)
             self.assertFalse(self.fake_wm.tuner_open)
             self.assertIn(("down", 0.90, 0.85, "tuner"), self.fake_wm.pointer_events)
+
+    async def test_create_song_defaults_to_default_scroll_speed(self) -> None:
+        resp = await self.client.post(
+            "/api/songs",
+            json={"title": "Default Speed Song", "body": "[C]Test"},
+        )
+        self.assertEqual(resp.status, 201)
+        song = (await resp.json())["song"]
+        self.assertEqual(song["speed"], DEFAULT_SCROLL_SPEED)
+
+    async def test_static_files_all_served_no_store(self) -> None:
+        for filename, _content_type in STATIC_FILES:
+            resp = await self.client.get(f"/{filename}")
+            self.assertEqual(resp.status, 200, msg=f"Missing static route for {filename}")
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+    async def test_malformed_json_and_ws_inputs_handled_safely(self) -> None:
+        resp = await self.client.post("/api/songs", data="[1, 2, 3]", headers={"Content-Type": "application/json"})
+        self.assertEqual(resp.status, 400)
+
+        async with self.client.ws_connect("/ws") as ws:
+            await ws.receive_json()
+            await ws.send_json({"type": "pointer_down", "x": "bad", "y": None})
+            await ws.send_json({"type": "output_level", "value": True})
+            await ws.send_json({"type": "set_tab", "tab": "live"})
+            reply = await ws.receive_json()
+            self.assertEqual(reply["type"], "state")
+            self.assertEqual(self.fake_wm.pointer_events, [])
+            self.assertEqual(self.midi.output_level, 100)
+
+    async def test_stream_loop_survives_capture_exception(self) -> None:
+        attempts = {"count": 0}
+
+        def flaky_capture():
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient capture failure")
+            return b"\xff\xd8\xff\xe0RECOVERED"
+
+        self.fake_wm.capture_jpeg = flaky_capture
+        self.web_server._stream_task = asyncio.create_task(self.web_server._stream_loop())
+
+        async with self.client.ws_connect("/ws") as ws:
+            await ws.receive_json()
+            await ws.send_json({"type": "set_tab", "tab": "remote"})
+            got_frame = False
+            for _ in range(15):
+                msg = await ws.receive()
+                if msg.data == b"\xff\xd8\xff\xe0RECOVERED":
+                    got_frame = True
+                    break
+            self.assertTrue(got_frame)
+            self.assertGreaterEqual(attempts["count"], 2)
 
 
 if __name__ == "__main__":

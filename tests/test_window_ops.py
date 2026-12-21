@@ -1,0 +1,152 @@
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from PIL import Image, ImageDraw
+
+from window_manager import WindowManager
+from window_ops.image_recognition import _template_cache, detect_tuner_popover, find_tuner_button
+from window_ops.screen_capture import encode_jpeg
+from window_ops.window_locator import find_target_info
+
+
+class TestWindowOps(unittest.TestCase):
+    def test_encode_jpeg_returns_valid_header(self) -> None:
+        img = Image.new("RGB", (32, 24), (10, 20, 30))
+        data = encode_jpeg(img, quality=70)
+        self.assertIsNotNone(data)
+        self.assertTrue(data.startswith(b"\xff\xd8\xff"))
+
+    def test_detect_tuner_popover_rejects_tiny_or_incomplete(self) -> None:
+        tiny = Image.new("RGB", (100, 100), (25, 25, 25))
+        self.assertIsNone(detect_tuner_popover(tiny))
+
+        no_left = Image.new("RGB", (987, 1033), (25, 25, 25))
+        draw = ImageDraw.Draw(no_left)
+        draw.line([(347, 58), (984, 58)], fill=(102, 102, 102))
+        draw.line([(347, 456), (984, 456)], fill=(102, 102, 102))
+        self.assertIsNone(detect_tuner_popover(no_left, icon_rel_pos=(0.816, 0.028)))
+
+    def test_find_tuner_button_caches_template_by_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpl_path = os.path.join(tmpdir, "tmpl.png")
+            tmpl = Image.new("L", (24, 24), 20)
+            ImageDraw.Draw(tmpl).rectangle([6, 6, 18, 18], fill=220)
+            tmpl.save(tmpl_path)
+
+            img = Image.new("RGB", (900, 900), (20, 20, 20))
+            img.paste(tmpl.convert("RGB"), (720, 40))
+
+            _template_cache.pop(tmpl_path, None)
+            with (
+                patch("window_ops.image_recognition.config.TUNER_TEMPLATE_PATH", tmpl_path),
+                patch("window_ops.image_recognition.Image.open", wraps=Image.open) as mock_open,
+            ):
+                res1 = find_tuner_button(img, threshold=0.8)
+                res2 = find_tuner_button(img, threshold=0.8)
+                self.assertIsNotNone(res1)
+                self.assertIsNotNone(res2)
+                self.assertEqual(mock_open.call_count, 1)
+            _template_cache.pop(tmpl_path, None)
+
+    def test_find_target_info_priority_aux_dialog_menu_main(self) -> None:
+        windows = {
+            10: (100, "Main", (0, 0, 900, 900)),
+            20: (100, "#32768", (700, 100, 980, 400)),
+            30: (100, "#32770", (100, 100, 500, 400)),
+            40: (200, "AuxCls", (50, 50, 450, 350)),
+        }
+
+        def fake_enum(cb, _lp):
+            for h in windows:
+                cb(h, 0)
+
+        with (
+            patch("window_ops.window_locator.get_pids_by_names", side_effect=lambda names: {200} if "zmuac2audiocp.exe" in names else {100}),
+            patch("window_ops.window_locator.win32gui.EnumWindows", side_effect=fake_enum),
+            patch("window_ops.window_locator.win32gui.IsWindowVisible", return_value=True),
+            patch("window_ops.window_locator.win32gui.IsIconic", return_value=False),
+            patch("window_ops.window_locator.win32process.GetWindowThreadProcessId", side_effect=lambda h: (1, windows[h][0])),
+            patch("window_ops.window_locator.win32gui.GetClassName", side_effect=lambda h: windows[h][1]),
+            patch("window_ops.window_locator.win32gui.GetWindowRect", side_effect=lambda h: windows[h][2]),
+            patch("window_ops.window_locator.win32gui.GetWindowText", side_effect=lambda h: f"Title{h}"),
+            patch("window_ops.window_locator.get_main_target_rect", return_value=(0, 0, 900, 900)),
+        ):
+            # 1. Aux wins over everything
+            info = find_target_info(stadium_hwnd=10)
+            self.assertEqual(info[0], "aux:Title40")
+
+            # 2. Remove aux -> dialog wins
+            windows.pop(40)
+            info = find_target_info(stadium_hwnd=10)
+            self.assertEqual(info[0], "dialog:Title30")
+
+            # 3. Remove dialog -> menu union wins
+            windows.pop(30)
+            info = find_target_info(stadium_hwnd=10)
+            self.assertEqual(info[0], "menu")
+            self.assertEqual(info[2], (0, 0, 980, 900))
+
+            # 4. Remove menu -> main wins
+            windows.pop(20)
+            info = find_target_info(stadium_hwnd=10)
+            self.assertEqual(info[0], "main")
+
+    def test_capture_tuner_jpeg_thread_safe_when_rect_cleared(self) -> None:
+        wm = WindowManager()
+        wm._tuner_open = True
+        wm._tuner_rect = (10, 20, 200, 150)
+        wm._tuner_last_detect_at = 1e18
+
+        errors = []
+        stop = threading.Event()
+
+        def toggler():
+            while not stop.is_set():
+                wm._clear_tuner_state()
+                with wm._state_lock:
+                    wm._tuner_open = True
+                    wm._tuner_rect = (10, 20, 200, 150)
+                    wm._tuner_last_detect_at = 1e18
+
+        t = threading.Thread(target=toggler, daemon=True)
+        t.start()
+        try:
+            with (
+                patch.object(wm, "find_stadium_hwnd", return_value=100),
+                patch.object(wm, "_get_main_target_rect", return_value=(0, 0, 900, 900)),
+                patch.object(wm._capturer, "capture_mss", return_value=b"\xff\xd8OK"),
+                patch.object(wm, "_capture_mss_pil", return_value=None),
+            ):
+                for _ in range(100):
+                    try:
+                        wm.capture_tuner_jpeg()
+                    except Exception as exc:
+                        errors.append(exc)
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+
+        self.assertEqual(errors, [])
+
+    def test_stop_stadium_notifies_when_tuner_was_open(self) -> None:
+        wm = WindowManager()
+        wm._tuner_open = True
+        wm._tuner_rect = (10, 20, 300, 200)
+        notified = []
+        wm.set_tuner_state_callback(lambda: notified.append(wm.is_tuner_open()))
+
+        with patch("window_manager.stop_stadium_processes"):
+            wm.stop_stadium()
+
+        self.assertFalse(wm.is_tuner_open())
+        self.assertEqual(notified, [False])
+
+
+if __name__ == "__main__":
+    unittest.main()
