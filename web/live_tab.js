@@ -1,106 +1,333 @@
 const STORAGE_KEY_LAST_SONG = "helix_ctrl_last_song_id";
 
-const CHORD_TOKEN_RE =
-  /^(?:[A-G](?:#|b|♯|♭)?(?:maj|min|m|dim|aug|sus|add)?[0-9]*(?:[-+][0-9]+)?(?:\([#b0-9,+]+\))?(?:\/[A-G](?:#|b|♯|♭)?)?|N\.C\.|NC|\||\/)$/i;
-
-function isChordOnlyLine(line) {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.includes("[") || trimmed.includes("]")) {
-    return false;
-  }
-  const tokens = trimmed.split(/\s+/);
-  let hasChord = false;
-  for (const tok of tokens) {
-    if (!CHORD_TOKEN_RE.test(tok)) {
-      return false;
-    }
-    if (!/^(\||\/)$/.test(tok)) {
-      hasChord = true;
-    }
-  }
-  return hasChord;
-}
-
 const MIN_SPEED = 5;
 const MAX_SPEED = 20;
 const DEFAULT_SPEED = 10;
 const SPEED_STEP = 1;
+const MIN_CHORD_GAP_PX = 5;
 
-function appendChordPair(container, chordName, text) {
-  const pair = document.createElement("span");
-  pair.className = "chord-pair";
+const FURIGANA_CONTENT_RE = /^[ぁ-んァ-ヶー0-9拍\s]+$/;
 
-  const chordEl = document.createElement("span");
-  chordEl.className = chordName ? "chord-tag" : "chord-tag empty";
-  chordEl.textContent = chordName || "\u00a0";
-
-  const textEl = document.createElement("span");
-  textEl.className = "chord-text";
-  textEl.textContent = text;
-
-  pair.appendChild(chordEl);
-  pair.appendChild(textEl);
-  container.appendChild(pair);
+function isBarOnlyBracket(chordName) {
+  return /^\|+$/.test(chordName.trim());
 }
 
-function appendPlainChunk(container, plain) {
-  // Group contiguous ASCII word characters so English words wrap cleanly; split CJK/spaces per char
-  const parts = plain.match(/[A-Za-z0-9'’-]+|[\s\S]/g) || [];
-  for (const part of parts) {
-    appendChordPair(container, "", part);
-  }
-}
-
-function renderInlineBracketLine(line) {
-  const container = document.createElement("div");
-  container.className = "lyric-line";
-
+/**
+ * Parse a ChordWiki line into tokens:
+ * - { type: "chord", value: "G#m7" }
+ * - { type: "char", value: "あ" } (single UTF-16 code unit / code point safe)
+ * Bracket tokens containing only bar lines like [|] are kept as lyric characters.
+ */
+function tokenizeChordWikiLine(line) {
+  const tokens = [];
   const regex = /\[([^\]]+)\]/g;
   let lastIndex = 0;
   let match;
-  let hasBracket = false;
+  let hasChord = false;
+
+  const pushChars = (str) => {
+    for (const ch of str) {
+      tokens.push({ type: "char", value: ch });
+    }
+  };
 
   while ((match = regex.exec(line)) !== null) {
-    if (!hasBracket) {
-      hasBracket = true;
-      container.classList.add("inline-chord-line");
-    }
     if (match.index > lastIndex) {
-      appendPlainChunk(container, line.slice(lastIndex, match.index));
+      pushChars(line.slice(lastIndex, match.index));
     }
-
-    const chordName = match[1];
-    const afterIdx = regex.lastIndex;
-    const nextChar = afterIdx < line.length && line[afterIdx] !== "[" ? line[afterIdx] : " ";
-    lastIndex = afterIdx < line.length && line[afterIdx] !== "[" ? afterIdx + 1 : afterIdx;
-
-    appendChordPair(container, chordName, nextChar);
-  }
-
-  if (!hasBracket) {
-    container.textContent = line;
-    return container;
+    const rawChord = match[1].trim();
+    if (!rawChord) {
+      lastIndex = regex.lastIndex;
+      continue;
+    }
+    if (isBarOnlyBracket(rawChord)) {
+      pushChars(rawChord);
+    } else {
+      hasChord = true;
+      tokens.push({ type: "chord", value: rawChord });
+    }
+    lastIndex = regex.lastIndex;
   }
 
   if (lastIndex < line.length) {
-    appendPlainChunk(container, line.slice(lastIndex));
+    pushChars(line.slice(lastIndex));
   }
+
+  return { tokens, hasChord };
+}
+
+/**
+ * Build a flat stream of render units:
+ * Each unit is either:
+ * - { kind: "bar", char: "|", chords: [...] }
+ * - { kind: "glyph", char: "あ", chords: [...], group: null | "word" | "furigana" | "rhythm" }
+ * - { kind: "orphan-chord", chords: [...] } (consecutive chords with no lyric char between, or trailing chord)
+ *
+ * Notice: NEVER drops any lyric character (including l, I, |).
+ */
+function buildRenderUnits(tokens) {
+  const units = [];
+  let pendingChords = [];
+
+  for (const tok of tokens) {
+    if (tok.type === "chord") {
+      pendingChords.push(tok.value);
+      continue;
+    }
+    const ch = tok.value;
+    if (ch === "|") {
+      // Bar line stays visually distinct as a divider; if a chord immediately precedes |,
+      // anchor the chord onto the bar line without discarding either symbol.
+      units.push({ kind: "bar", char: "|", chords: pendingChords });
+      pendingChords = [];
+    } else {
+      units.push({ kind: "glyph", char: ch, chords: pendingChords, groupId: -1, groupType: null });
+      pendingChords = [];
+    }
+  }
+
+  if (pendingChords.length > 0) {
+    units.push({ kind: "orphan-chord", char: "\u00a0", chords: pendingChords, groupId: -1, groupType: null });
+  }
+
+  // Mark short parenthesized furigana spans: (せ[G#m7]ま), (た[F#m7]いくつ), (2拍), etc.
+  let nextGroupId = 1;
+  for (let i = 0; i < units.length; i++) {
+    if (units[i].kind !== "glyph" || units[i].char !== "(") continue;
+    let closeIdx = -1;
+    let inner = "";
+    for (let j = i + 1; j < units.length; j++) {
+      const u = units[j];
+      if (u.kind !== "glyph") break;
+      if (u.char === ")") {
+        closeIdx = j;
+        break;
+      }
+      if (u.char === "(") break;
+      inner += u.char;
+      if (inner.length > 10) break;
+    }
+    if (closeIdx > i + 1 && FURIGANA_CONTENT_RE.test(inner)) {
+      const gid = nextGroupId++;
+      for (let k = i; k <= closeIdx; k++) {
+        units[k].groupId = gid;
+        units[k].groupType = "furigana";
+      }
+      i = closeIdx;
+    }
+  }
+
+  // Mark ASCII word runs (so English words like "remember", "shall", "wanna", "lalala" never split mid-word)
+  const isWordChar = (ch) => /[A-Za-z0-9'’]/.test(ch);
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.kind !== "glyph" || u.groupType !== null || !isWordChar(u.char)) continue;
+    let end = i;
+    while (end + 1 < units.length) {
+      const nxt = units[end + 1];
+      if (nxt.kind === "glyph" && nxt.groupType === null && isWordChar(nxt.char)) {
+        end++;
+      } else if (
+        nxt.kind === "glyph" &&
+        nxt.groupType === null &&
+        nxt.char === "-" &&
+        end + 2 < units.length &&
+        units[end + 2].kind === "glyph" &&
+        units[end + 2].groupType === null &&
+        isWordChar(units[end + 2].char)
+      ) {
+        // Keep hyphenated words like "well-known" together
+        end += 2;
+      } else {
+        break;
+      }
+    }
+    if (end > i) {
+      const gid = nextGroupId++;
+      for (let k = i; k <= end; k++) {
+        units[k].groupId = gid;
+        units[k].groupType = "word";
+      }
+    }
+    i = end;
+  }
+
+  // Mark rhythm/beat notation runs (-, >) outside words and furigana
+  const isRhythmChar = (ch) => ch === "-" || ch === ">";
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (u.kind !== "glyph" || u.groupType !== null || !isRhythmChar(u.char)) continue;
+    let end = i;
+    while (
+      end + 1 < units.length &&
+      units[end + 1].kind === "glyph" &&
+      units[end + 1].groupType === null &&
+      isRhythmChar(units[end + 1].char)
+    ) {
+      end++;
+    }
+    const len = end - i + 1;
+    let hasGt = false;
+    let hasChord = false;
+    for (let k = i; k <= end; k++) {
+      if (units[k].char === ">") hasGt = true;
+      if (units[k].chords.length > 0) hasChord = true;
+    }
+    const prevIsBoundary = i === 0 || units[i - 1].kind === "bar" || /\s/.test(units[i - 1].char);
+    const nextIsBoundary = end === units.length - 1 || units[end + 1].kind === "bar" || /\s/.test(units[end + 1].char);
+    const isRhythm = len >= 2 || hasGt || hasChord || prevIsBoundary || nextIsBoundary;
+    if (isRhythm) {
+      const gid = nextGroupId++;
+      for (let k = i; k <= end; k++) {
+        units[k].groupId = gid;
+        units[k].groupType = "rhythm";
+      }
+    }
+    i = end;
+  }
+
+  return units;
+}
+
+function appendUnitEl(parent, unit) {
+  const hasChords = unit.chords && unit.chords.length > 0;
+  if (!hasChords) {
+    if (unit.kind === "bar") {
+      const bar = document.createElement("span");
+      bar.className = "bar-line";
+      bar.textContent = "|";
+      parent.appendChild(bar);
+    } else {
+      parent.appendChild(document.createTextNode(unit.char));
+    }
+    return;
+  }
+
+  // Multiple consecutive chords (rare) join cleanly with a space on the tag
+  const chordLabel = unit.chords.join(" ");
+  const anchor = document.createElement("span");
+  anchor.className = unit.kind === "orphan-chord" ? "chord-anchor empty-anchor" : "chord-anchor";
+
+  const tag = document.createElement("span");
+  tag.className = "chord-tag";
+  tag.textContent = chordLabel;
+  anchor.appendChild(tag);
+
+  if (unit.kind === "bar") {
+    const bar = document.createElement("span");
+    bar.className = "bar-line";
+    bar.textContent = "|";
+    anchor.appendChild(bar);
+  } else {
+    anchor.appendChild(document.createTextNode(unit.char));
+  }
+
+  parent.appendChild(anchor);
+}
+
+function renderChordWikiLine(line) {
+  const { tokens, hasChord } = tokenizeChordWikiLine(line);
+  const units = buildRenderUnits(tokens);
+
+  const container = document.createElement("div");
+  container.className = hasChord ? "lyric-line inline-chord-line" : "lyric-line plain-line";
+
+  let i = 0;
+  while (i < units.length) {
+    const u = units[i];
+    if (u.groupId > 0) {
+      const gid = u.groupId;
+      const wrapper = document.createElement("span");
+      if (u.groupType === "furigana") {
+        wrapper.className = "furigana";
+      } else if (u.groupType === "word") {
+        wrapper.className = "nobreak";
+      } else if (u.groupType === "rhythm") {
+        wrapper.className = "rhythm-mark";
+      }
+      while (i < units.length && units[i].groupId === gid) {
+        appendUnitEl(wrapper, units[i]);
+        i++;
+      }
+      container.appendChild(wrapper);
+    } else {
+      appendUnitEl(container, u);
+      i++;
+    }
+  }
+
   return container;
+}
+
+/**
+ * Resolve horizontal collisions between consecutive chord tags on the same visual line
+ * by adding the minimal margin-left needed ONLY where two chord labels would touch/overlap.
+ * Words and Japanese phrases stay completely intact everywhere else.
+ */
+function resolveChordCollisions(rootEl) {
+  if (!rootEl) return;
+  const lines = rootEl.querySelectorAll(".lyric-line.inline-chord-line");
+  for (const line of lines) {
+    const anchors = line.querySelectorAll(".chord-anchor");
+    if (anchors.length === 0) continue;
+
+    for (const anchor of anchors) {
+      anchor.style.marginLeft = "";
+    }
+    if (anchors.length < 2) continue;
+
+    // Skip lines that are hidden (0 rect)
+    const lineRect = line.getBoundingClientRect();
+    if (lineRect.width <= 0) continue;
+
+    let prevTagRect = null;
+    for (const anchor of anchors) {
+      const tag = anchor.querySelector(".chord-tag");
+      if (!tag) continue;
+      let tagRect = tag.getBoundingClientRect();
+      if (tagRect.width <= 0) continue;
+
+      if (prevTagRect && Math.abs(tagRect.top - prevTagRect.top) < 12) {
+        const needed = prevTagRect.right + MIN_CHORD_GAP_PX - tagRect.left;
+        if (needed > 0.5) {
+          const prevTop = tagRect.top;
+          anchor.style.marginLeft = `${Math.ceil(needed)}px`;
+          tagRect = tag.getBoundingClientRect();
+          // If adding margin pushed this anchor onto a new visual line, clear the stray indent
+          if (Math.abs(tagRect.top - prevTop) >= 12) {
+            anchor.style.marginLeft = "";
+            tagRect = tag.getBoundingClientRect();
+          }
+        }
+      }
+      prevTagRect = tagRect;
+    }
+  }
 }
 
 function renderChordLyrics(body, targetEl) {
   targetEl.innerHTML = "";
-  const lines = String(body || "")
+  const normalized = String(body || "")
     .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .split("\n");
+    .replace(/\r/g, "\n");
+
+  if (!normalized.trim()) {
+    const empty = document.createElement("div");
+    empty.className = "empty-lyrics-hint";
+    empty.textContent = "「編集」をタップして ChordWiki 形式の歌詞・コードを入力してください";
+    targetEl.appendChild(empty);
+    return;
+  }
+
+  const lines = normalized.split("\n");
+  let currentContainer = targetEl;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed) {
       const blank = document.createElement("div");
       blank.className = "lyric-line blank";
-      targetEl.appendChild(blank);
+      currentContainer.appendChild(blank);
       continue;
     }
 
@@ -108,40 +335,56 @@ function renderChordLyrics(body, targetEl) {
       continue;
     }
 
-    const commentMatch = trimmed.match(/^\{(?:comment|c):\s*(.+?)\}$/i);
+    if (/^\{(?:soc|start_of_chorus)\}$/i.test(trimmed)) {
+      const chorus = document.createElement("div");
+      chorus.className = "chorus-block";
+      targetEl.appendChild(chorus);
+      currentContainer = chorus;
+      continue;
+    }
+
+    if (/^\{(?:eoc|end_of_chorus)\}$/i.test(trimmed)) {
+      currentContainer = targetEl;
+      continue;
+    }
+
+    const commentMatch = trimmed.match(/^\{(?:comment|c|ci|comment_italic):\s*(.+?)\}$/i);
     if (commentMatch || trimmed.startsWith("#")) {
+      const isItalic = Boolean(commentMatch && /^\{(?:ci|comment_italic):/i.test(trimmed));
+      const wrap = document.createElement("div");
+      wrap.className = "comment-wrap";
       const el = document.createElement("div");
-      el.className = "lyric-line comment";
+      el.className = isItalic ? "lyric-line comment italic" : "lyric-line comment";
       el.textContent = commentMatch ? commentMatch[1] : trimmed.replace(/^#+\s*/, "");
-      targetEl.appendChild(el);
+      wrap.appendChild(el);
+      currentContainer.appendChild(wrap);
       continue;
     }
 
-    if (isChordOnlyLine(rawLine)) {
-      const el = document.createElement("div");
-      el.className = "lyric-line chord-only";
-      el.textContent = rawLine;
-      targetEl.appendChild(el);
-      continue;
-    }
-
-    targetEl.appendChild(renderInlineBracketLine(rawLine));
+    currentContainer.appendChild(renderChordWikiLine(rawLine));
   }
+
+  resolveChordCollisions(targetEl);
 }
 
 export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () => {} } = {}) {
+  const tabLivePanel = document.getElementById("tab-live");
   const viewport = document.getElementById("lyrics-viewport");
   const content = document.getElementById("lyrics-content");
+  const editorPanel = document.getElementById("lyrics-editor-panel");
+  const editorStatus = document.getElementById("editor-status");
   const titleEl = document.getElementById("current-song-title");
   const speedLabel = document.getElementById("speed-label");
   const statusBar = document.getElementById("scroll-status-bar");
   const statusText = document.getElementById("scroll-status-text");
+  const btnToggleMode = document.getElementById("btn-toggle-mode");
 
   const btnLiveTuner = document.getElementById("btn-live-tuner");
   const btnOpenSongs = document.getElementById("btn-open-songs");
+  const toolbarMetaInputs = document.getElementById("toolbar-meta-inputs");
+  const toolbarScroll = tabLivePanel ? tabLivePanel.querySelector(".live-toolbar-scroll") : null;
   const btnSpeedDown = document.getElementById("btn-speed-down");
   const btnSpeedUp = document.getElementById("btn-speed-up");
-  const btnSpeedSave = document.getElementById("btn-speed-save");
 
   const tunerModal = document.getElementById("tuner-modal");
   const btnCloseTuner = document.getElementById("btn-close-tuner");
@@ -151,29 +394,28 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
   const tunerCtx = tunerCanvas ? tunerCanvas.getContext("2d", { alpha: false }) : null;
 
   const modal = document.getElementById("song-modal");
-  const modalTitle = document.getElementById("modal-title");
   const btnCloseModal = document.getElementById("btn-close-modal");
-  const listView = document.getElementById("song-list-view");
-  const editorView = document.getElementById("song-editor-view");
   const songListEl = document.getElementById("song-list");
   const btnNewSong = document.getElementById("btn-new-song");
-  const btnEditCurrent = document.getElementById("btn-edit-current");
 
-  const editIdInput = document.getElementById("edit-song-id");
   const editTitleInput = document.getElementById("edit-song-title");
   const editArtistInput = document.getElementById("edit-song-artist");
-  const editSpeedInput = document.getElementById("edit-song-speed");
   const editBodyInput = document.getElementById("edit-song-body");
-  const btnDeleteSong = document.getElementById("btn-delete-song");
-  const btnCancelEdit = document.getElementById("btn-cancel-edit");
 
   let songs = [];
   let currentSong = null;
   let scrollSpeed = DEFAULT_SPEED;
   let isScrolling = false;
+  let isEditing = false;
+  let isNewDraft = false;
+  let lastSavedSnapshot = null;
+  let isSaving = false;
+  let statusNotice = "";
+  let statusNoticeTimer = null;
   let rafId = null;
   let lastFrameTs = 0;
   let scrollAccumulator = 0;
+  let relayoutRaf = null;
 
   // Live tuner overlay state
   let tunerOpen = false;
@@ -357,16 +599,262 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
     tunerCanvas.addEventListener("pointerup", endTunerPtr);
     tunerCanvas.addEventListener("pointercancel", endTunerPtr);
   }
+  function scheduleRelayoutChords() {
+    if (isEditing) return;
+    if (relayoutRaf !== null) cancelAnimationFrame(relayoutRaf);
+    relayoutRaf = requestAnimationFrame(() => {
+      relayoutRaf = null;
+      resolveChordCollisions(content);
+    });
+  }
+
+  if (typeof ResizeObserver === "function" && viewport) {
+    const ro = new ResizeObserver(() => scheduleRelayoutChords());
+    ro.observe(viewport);
+  }
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => scheduleRelayoutChords()).catch(() => {});
+  }
+
   window.addEventListener("resize", () => {
     if (tunerOpen) resizeTunerCanvas();
+    scheduleRelayoutChords();
   });
 
-  function updateScrollUi() {
-    statusBar.classList.toggle("scrolling", isScrolling);
-    statusText.textContent = isScrolling
-      ? `自動スクロール中 (${Math.round(scrollSpeed)} px/s) — タップで停止`
-      : "停止中（歌詞エリアをタップで開始）";
+  function setEditorStatus(msg) {
+    if (!editorStatus) return;
+    if (!msg) {
+      editorStatus.textContent = "";
+      editorStatus.classList.add("hidden");
+    } else {
+      editorStatus.textContent = msg;
+      editorStatus.classList.remove("hidden");
+    }
   }
+
+  function updateToolbarTitle() {
+    if (isEditing && isNewDraft) {
+      const draftTitle = editTitleInput.value.trim();
+      titleEl.textContent = draftTitle ? `${draftTitle}（新規）` : "新規曲";
+      return;
+    }
+    if (!currentSong) {
+      titleEl.textContent = "曲を選択";
+      return;
+    }
+    titleEl.textContent = currentSong.artist
+      ? `${currentSong.title} - ${currentSong.artist}`
+      : currentSong.title;
+  }
+
+  function updateScrollUi() {
+    statusBar.classList.toggle("scrolling", !isEditing && isScrolling);
+    statusBar.classList.toggle("editing", isEditing);
+    if (btnToggleMode) {
+      btnToggleMode.textContent = isEditing ? "表示" : "編集";
+      btnToggleMode.classList.toggle("active", isEditing);
+      btnToggleMode.setAttribute("aria-pressed", String(isEditing));
+    }
+    if (statusNotice && !isEditing) {
+      statusText.textContent = statusNotice;
+      return;
+    }
+    if (isEditing) {
+      statusText.textContent = isNewDraft
+        ? "新規作成中（「表示」で保存）"
+        : "編集中（「表示」で保存）";
+    } else {
+      statusText.textContent = isScrolling
+        ? `自動スクロール中 (${Math.round(scrollSpeed)} px/s) — タップで停止`
+        : "停止中（歌詞エリアをタップで開始）";
+    }
+  }
+
+  function showStatusNotice(msg) {
+    statusNotice = msg;
+    if (statusNoticeTimer) clearTimeout(statusNoticeTimer);
+    updateScrollUi();
+    statusNoticeTimer = setTimeout(() => {
+      statusNotice = "";
+      statusNoticeTimer = null;
+      updateScrollUi();
+    }, 1400);
+  }
+
+  function getEditorPayload() {
+    return {
+      title: editTitleInput.value.trim(),
+      artist: editArtistInput.value.trim(),
+      speed: scrollSpeed,
+      body: editBodyInput.value,
+    };
+  }
+
+  function isEditorDirty() {
+    if (!lastSavedSnapshot) {
+      const p = getEditorPayload();
+      return Boolean(p.title || p.artist || p.body.trim());
+    }
+    const p = getEditorPayload();
+    return (
+      p.title !== lastSavedSnapshot.title ||
+      p.artist !== lastSavedSnapshot.artist ||
+      p.speed !== lastSavedSnapshot.speed ||
+      p.body !== lastSavedSnapshot.body
+    );
+  }
+
+  function setEditingDom(editing) {
+    isEditing = editing;
+    if (tabLivePanel) tabLivePanel.classList.toggle("editing", editing);
+    if (btnOpenSongs) btnOpenSongs.classList.toggle("hidden", editing);
+    if (toolbarMetaInputs) toolbarMetaInputs.classList.toggle("hidden", !editing);
+    if (toolbarScroll) toolbarScroll.scrollLeft = 0;
+    viewport.classList.toggle("hidden", editing);
+    editorPanel.classList.toggle("hidden", !editing);
+    updateScrollUi();
+  }
+
+  function renderCurrentSong() {
+    if (!currentSong) {
+      content.innerHTML = "";
+      const empty = document.createElement("div");
+      empty.className = "empty-lyrics-hint";
+      empty.textContent = "「＋ 新規追加」または「編集」から曲を追加してください";
+      content.appendChild(empty);
+      updateToolbarTitle();
+      return;
+    }
+    updateToolbarTitle();
+    renderChordLyrics(currentSong.body, content);
+    scheduleRelayoutChords();
+  }
+
+  function enterEditMode(asNew = false) {
+    stopAutoScroll();
+    setEditorStatus("");
+    isNewDraft = asNew || !currentSong;
+    if (isNewDraft) {
+      editTitleInput.value = "";
+      editArtistInput.value = "";
+      editBodyInput.value = "";
+      setSpeed(DEFAULT_SPEED);
+      lastSavedSnapshot = null;
+    } else {
+      editTitleInput.value = currentSong.title || "";
+      editArtistInput.value = currentSong.artist || "";
+      editBodyInput.value = currentSong.body || "";
+      // Preserve any temporary speed adjustment made in view mode so toggling 編集 → 表示 saves it
+      const savedSpeed = Math.max(
+        MIN_SPEED,
+        Math.min(MAX_SPEED, Math.round(Number(currentSong.speed ?? DEFAULT_SPEED) || DEFAULT_SPEED))
+      );
+      lastSavedSnapshot = {
+        id: currentSong.id,
+        title: (currentSong.title || "").trim(),
+        artist: (currentSong.artist || "").trim(),
+        speed: savedSpeed,
+        body: currentSong.body || "",
+      };
+    }
+    setEditingDom(true);
+    updateToolbarTitle();
+    if (isNewDraft) {
+      editTitleInput.focus();
+    } else {
+      editBodyInput.focus();
+    }
+  }
+
+  async function saveEditorSong({ allowDiscardEmptyNew = false } = {}) {
+    if (isSaving) return false;
+    const payload = getEditorPayload();
+    if (!payload.title) {
+      if (isNewDraft && allowDiscardEmptyNew && !payload.artist && !payload.body.trim()) {
+        // Empty new draft — discard cleanly without creating a blank file
+        isNewDraft = false;
+        setEditorStatus("");
+        return true;
+      }
+      setEditorStatus("曲名を入力してください");
+      editTitleInput.focus();
+      return false;
+    }
+
+    if (!isNewDraft && currentSong && !isEditorDirty()) {
+      setEditorStatus("");
+      return true;
+    }
+
+    isSaving = true;
+    setEditorStatus("");
+    try {
+      const url = isNewDraft || !currentSong
+        ? "/api/songs"
+        : `/api/songs/${encodeURIComponent(currentSong.id)}`;
+      const method = isNewDraft || !currentSong ? "POST" : "PUT";
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        let errText = "保存に失敗しました";
+        try {
+          const errData = await res.json();
+          if (errData && errData.error) errText = `保存に失敗しました: ${errData.error}`;
+        } catch {
+          // keep fallback
+        }
+        setEditorStatus(errText);
+        return false;
+      }
+      const data = await res.json();
+      currentSong = data.song;
+      isNewDraft = false;
+      localStorage.setItem(STORAGE_KEY_LAST_SONG, currentSong.id);
+      lastSavedSnapshot = {
+        id: currentSong.id,
+        title: (currentSong.title || "").trim(),
+        artist: (currentSong.artist || "").trim(),
+        speed: scrollSpeed,
+        body: currentSong.body || "",
+      };
+      await refreshSongList({ autoLoad: false });
+      updateToolbarTitle();
+      showStatusNotice("保存しました");
+      return true;
+    } catch {
+      setEditorStatus("通信エラーで保存できませんでした");
+      return false;
+    } finally {
+      isSaving = false;
+    }
+  }
+
+  async function exitEditMode() {
+    if (!isEditing) return true;
+    const ok = await saveEditorSong({ allowDiscardEmptyNew: true });
+    if (!ok) return false;
+    setEditingDom(false);
+    renderCurrentSong();
+    return true;
+  }
+
+  if (btnToggleMode) {
+    btnToggleMode.addEventListener("click", async () => {
+      if (isEditing) {
+        await exitEditMode();
+      } else {
+        enterEditMode(!currentSong);
+      }
+    });
+  }
+
+  editTitleInput.addEventListener("input", () => {
+    setEditorStatus("");
+    if (isNewDraft) updateToolbarTitle();
+  });
 
   function stopAutoScroll() {
     isScrolling = false;
@@ -406,6 +894,7 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
   }
 
   function toggleAutoScroll() {
+    if (isEditing) return;
     if (isScrolling) {
       stopAutoScroll();
     } else {
@@ -451,50 +940,40 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
   btnSpeedDown.addEventListener("click", () => setSpeed(scrollSpeed - SPEED_STEP));
   btnSpeedUp.addEventListener("click", () => setSpeed(scrollSpeed + SPEED_STEP));
 
-  btnSpeedSave.addEventListener("click", async () => {
-    if (!currentSong) return;
-    const res = await fetch(`/api/songs/${encodeURIComponent(currentSong.id)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ speed: scrollSpeed }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      currentSong = data.song;
-      const orig = btnSpeedSave.textContent;
-      btnSpeedSave.textContent = "保存済";
-      setTimeout(() => {
-        btnSpeedSave.textContent = orig;
-      }, 900);
-    }
-  });
-
   async function loadSong(songId) {
     const res = await fetch(`/api/songs/${encodeURIComponent(songId)}`);
     if (!res.ok) return;
     const data = await res.json();
     currentSong = data.song;
+    isNewDraft = false;
     localStorage.setItem(STORAGE_KEY_LAST_SONG, currentSong.id);
     stopAutoScroll();
+    setEditingDom(false);
     viewport.scrollTop = 0;
-    titleEl.textContent = currentSong.artist
-      ? `${currentSong.title} - ${currentSong.artist}`
-      : currentSong.title;
     setSpeed(currentSong.speed ?? DEFAULT_SPEED);
-    renderChordLyrics(currentSong.body, content);
+    lastSavedSnapshot = {
+      id: currentSong.id,
+      title: (currentSong.title || "").trim(),
+      artist: (currentSong.artist || "").trim(),
+      speed: scrollSpeed,
+      body: currentSong.body || "",
+    };
+    renderCurrentSong();
   }
 
-  async function refreshSongList() {
+  async function refreshSongList({ autoLoad = true } = {}) {
     const res = await fetch("/api/songs");
     if (!res.ok) return;
     const data = await res.json();
     songs = data.songs || [];
     renderSongList();
 
-    const savedId = localStorage.getItem(STORAGE_KEY_LAST_SONG);
-    if (!currentSong && songs.length > 0) {
+    if (autoLoad && !currentSong && songs.length > 0) {
+      const savedId = localStorage.getItem(STORAGE_KEY_LAST_SONG);
       const initial = songs.find((s) => s.id === savedId) || songs[0];
       await loadSong(initial.id);
+    } else if (!currentSong && songs.length === 0) {
+      renderCurrentSong();
     }
   }
 
@@ -502,20 +981,52 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
     songListEl.innerHTML = "";
     for (const song of songs) {
       const li = document.createElement("li");
-      li.className = "song-item" + (currentSong && currentSong.id === song.id ? " active" : "");
+      li.className = "song-item" + (currentSong && currentSong.id === song.id && !isNewDraft ? " active" : "");
 
-      const left = document.createElement("div");
+      const info = document.createElement("div");
+      info.className = "song-item-info";
       const name = document.createElement("div");
       name.className = "song-item-title";
       name.textContent = song.title;
       const meta = document.createElement("div");
       meta.className = "song-item-meta";
       meta.textContent = `${song.artist || "アーティスト未設定"} / 速度 ${song.speed}`;
-      left.appendChild(name);
-      left.appendChild(meta);
+      info.appendChild(name);
+      info.appendChild(meta);
 
-      li.appendChild(left);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "song-delete-btn";
+      delBtn.textContent = "削除";
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!confirm(`「${song.title}」を削除しますか？`)) return;
+        const res = await fetch(`/api/songs/${encodeURIComponent(song.id)}`, { method: "DELETE" });
+        if (!res.ok) return;
+        const deletedCurrent = currentSong && currentSong.id === song.id;
+        if (deletedCurrent) {
+          currentSong = null;
+          lastSavedSnapshot = null;
+          if (!isNewDraft) {
+            setEditingDom(false);
+          }
+        }
+        await refreshSongList({ autoLoad: deletedCurrent });
+        if (deletedCurrent && songs.length === 0) {
+          renderCurrentSong();
+        }
+      });
+
+      li.appendChild(info);
+      li.appendChild(delBtn);
       li.addEventListener("click", async () => {
+        if (isEditing && (!currentSong || currentSong.id !== song.id || isNewDraft)) {
+          const ok = await saveEditorSong({ allowDiscardEmptyNew: true });
+          if (!ok) {
+            closeModal();
+            return;
+          }
+        }
         await loadSong(song.id);
         closeModal();
       });
@@ -523,31 +1034,11 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
     }
   }
 
-  function showListView() {
-    modalTitle.textContent = "曲リスト";
-    listView.classList.remove("hidden");
-    editorView.classList.add("hidden");
-    renderSongList();
-  }
-
-  function showEditorView(song) {
-    modalTitle.textContent = song ? "曲を編集" : "新しい曲を追加";
-    listView.classList.add("hidden");
-    editorView.classList.remove("hidden");
-
-    editIdInput.value = song ? song.id : "";
-    editTitleInput.value = song ? song.title : "";
-    editArtistInput.value = song ? song.artist || "" : "";
-    editSpeedInput.value = String(song ? song.speed : scrollSpeed);
-    editBodyInput.value = song ? song.body : "";
-    btnDeleteSong.style.display = song ? "inline-block" : "none";
-  }
-
   function openModal() {
     stopAutoScroll();
-    showListView();
+    renderSongList();
     modal.classList.remove("hidden");
-    refreshSongList();
+    refreshSongList({ autoLoad: false });
   }
 
   function closeModal() {
@@ -556,51 +1047,16 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
 
   btnOpenSongs.addEventListener("click", openModal);
   btnCloseModal.addEventListener("click", closeModal);
-  btnNewSong.addEventListener("click", () => showEditorView(null));
-  btnEditCurrent.addEventListener("click", () => {
-    if (currentSong) showEditorView(currentSong);
-  });
-  btnCancelEdit.addEventListener("click", showListView);
-
-  editorView.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const id = editIdInput.value.trim();
-    const payload = {
-      title: editTitleInput.value.trim(),
-      artist: editArtistInput.value.trim(),
-      speed: Number(editSpeedInput.value) || DEFAULT_SPEED,
-      body: editBodyInput.value,
-    };
-
-    const url = id ? `/api/songs/${encodeURIComponent(id)}` : "/api/songs";
-    const method = id ? "PUT" : "POST";
-    const res = await fetch(url, {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      await refreshSongList();
-      await loadSong(data.song.id);
-      closeModal();
-    }
-  });
-
-  btnDeleteSong.addEventListener("click", async () => {
-    const id = editIdInput.value.trim();
-    if (!id) return;
-    if (!confirm("この曲を削除しますか？")) return;
-    const res = await fetch(`/api/songs/${encodeURIComponent(id)}`, { method: "DELETE" });
-    if (res.ok) {
-      if (currentSong && currentSong.id === id) {
-        currentSong = null;
-        content.innerHTML = "";
-        titleEl.textContent = "曲を選択";
+  btnNewSong.addEventListener("click", async () => {
+    if (isEditing && isEditorDirty()) {
+      const ok = await saveEditorSong({ allowDiscardEmptyNew: true });
+      if (!ok) {
+        closeModal();
+        return;
       }
-      await refreshSongList();
-      showListView();
     }
+    closeModal();
+    enterEditMode(true);
   });
 
   refreshSongList();
@@ -612,5 +1068,6 @@ export function initLiveTab({ sendToggleTuner = () => {}, sendTunerPointer = () 
     setTunerSize,
     isTunerOpen: () => tunerOpen,
     onTunerFrame,
+    onActivate: () => scheduleRelayoutChords(),
   };
 }

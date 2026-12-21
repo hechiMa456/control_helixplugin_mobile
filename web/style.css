@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b0d12;
   --nav-bg: #07090e;
   --subbar-bg: #0d111a;
@@ -152,6 +153,26 @@ html, body {
   color: #fef3c7;
 }
 
+.live-toolbar-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#tab-live.editing .live-toolbar-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+#tab-live.editing .live-toolbar-scroll::-webkit-scrollbar {
+  display: none;
+}
+
 .song-select-btn {
   flex: 1;
   min-width: 0;
@@ -166,6 +187,28 @@ html, body {
   border-radius: 8px;
   font-size: 14px;
   font-weight: 600;
+}
+
+.song-select-btn.hidden {
+  display: none;
+}
+
+.toolbar-meta-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+@media (max-width: 560px) {
+  .toolbar-meta-inputs {
+    flex: 1 0 100%;
+  }
+}
+
+.toolbar-meta-inputs.hidden {
+  display: none;
 }
 
 #current-song-title {
@@ -224,13 +267,17 @@ html, body {
 }
 
 .scroll-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   padding: 4px 12px;
   font-size: 11px;
   color: var(--muted);
   background: var(--subbar-bg);
   border-bottom: 1px solid #1a2030;
-  text-align: center;
   flex-shrink: 0;
+  text-align: center;
 }
 
 .scroll-status-bar.scrolling {
@@ -238,114 +285,313 @@ html, body {
   background: rgba(34, 197, 94, 0.08);
 }
 
+.scroll-status-bar.editing {
+  color: var(--chord);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+#scroll-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mode-toggle-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mode-toggle-btn.active {
+  background: rgba(251, 191, 36, 0.2);
+  border-color: var(--chord);
+  color: #fde68a;
+}
+
 .lyrics-viewport {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 16px 14px 48px 14px;
+  padding: 18px 8px 48px 8px;
   touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
 }
 
+.lyrics-viewport.hidden {
+  display: none;
+}
+
 .lyrics-content {
-  font-size: 19px;
+  font-size: 15.5px;
   line-height: 1.55;
   padding-bottom: 35vh;
+}
+
+.empty-lyrics-hint {
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+  padding: 36px 12px;
 }
 
 .lyric-line {
   margin-bottom: 10px;
   word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .lyric-line.blank {
-  height: 16px;
+  height: 12px;
+  margin-bottom: 0;
 }
 
 .lyric-line.comment {
+  display: inline-block;
   color: var(--accent);
-  font-size: 14px;
+  background: rgba(56, 189, 248, 0.1);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 5px 5px 0;
+  padding: 2px 8px;
+  font-size: 12.5px;
   font-weight: 700;
-  margin-top: 14px;
+  line-height: 1.35;
+  margin-top: 12px;
   margin-bottom: 6px;
-  opacity: 0.9;
 }
 
-.lyric-line.chord-only {
-  color: var(--chord);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 16px;
-  font-weight: 700;
-  white-space: pre-wrap;
-  margin-bottom: 2px;
+.lyric-line.comment.italic {
+  font-style: italic;
+  color: #7dd3fc;
+  border-left-color: rgba(125, 211, 252, 0.75);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.comment-wrap {
+  display: block;
+}
+
+.chorus-block {
+  border-left: 3px solid rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.035);
+  border-radius: 0 6px 6px 0;
+  padding: 6px 6px 4px 9px;
+  margin: 10px 0 12px 0;
+}
+
+.lyric-line.plain-line {
+  display: block;
+  line-height: 1.55;
+  padding-left: 1em;
+  text-indent: -1em;
+  margin-bottom: 8px;
 }
 
 .lyric-line.inline-chord-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  row-gap: 6px;
+  display: block;
+  font-size: 15.5px;
+  line-height: 2.55;
+  padding-left: 1em;
+  padding-right: 16px;
+  text-indent: -1em;
+  margin-bottom: 12px;
 }
 
-.chord-pair {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: flex-end;
-  margin: 0;
+.chord-anchor {
+  position: relative;
+  display: inline;
+  text-indent: 0;
+}
+
+.chord-anchor.empty-anchor {
+  display: inline-block;
+  min-width: 0.35em;
 }
 
 .chord-tag {
+  position: absolute;
+  left: 0;
+  bottom: 18px;
   color: var(--chord);
-  font-size: 13px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+  font-size: 11.5px;
   font-weight: 800;
-  line-height: 15px;
-  height: 15px;
-  white-space: pre;
-  padding-right: 4px;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  text-indent: 0;
+  pointer-events: none;
 }
 
-.chord-tag.empty {
-  padding-right: 0;
+.nobreak {
+  white-space: nowrap;
 }
 
-.chord-text {
-  line-height: 1.35;
-  white-space: pre;
+.furigana {
+  font-size: 0.8em;
+  color: rgba(148, 163, 184, 0.85);
+  white-space: nowrap;
 }
 
-/* Separated Output Level Footer */
+.furigana .chord-tag {
+  bottom: 17px;
+}
+
+.bar-line {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: rgba(56, 189, 248, 0.78);
+  font-weight: 700;
+  padding: 0 2px;
+  text-indent: 0;
+}
+
+.rhythm-mark {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: rgba(148, 163, 184, 0.72);
+  font-size: 0.9em;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.rhythm-mark .chord-tag {
+  bottom: 17px;
+}
+
+/* Inline ChordWiki Editor */
+.lyrics-editor-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px 10px;
+  background: var(--bg);
+}
+
+.lyrics-editor-panel.hidden {
+  display: none;
+}
+
+.editor-input {
+  width: 0;
+  min-width: 0;
+  height: 33px;
+  padding: 5px 9px;
+  background: #0d1017;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 13px;
+  font-family: inherit;
+  -webkit-appearance: none;
+  appearance: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.editor-input:-webkit-autofill,
+.editor-input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px #0d1017 inset;
+  box-shadow: 0 0 0 1000px #0d1017 inset;
+  -webkit-text-fill-color: var(--text);
+}
+
+.editor-input.title-input {
+  flex: 1 1 0;
+  font-weight: 700;
+}
+
+.editor-input.artist-input {
+  flex: 1.2 1 0;
+}
+
+.editor-status {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: #fca5a5;
+  padding: 2px 4px;
+}
+
+.editor-status.hidden {
+  display: none;
+}
+
+.editor-textarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  padding: 10px;
+  background: #0d1017;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: pan-y;
+}
+
+.editor-textarea:focus,
+.editor-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+#tab-live.editing .output-footer {
+  display: none;
+}
+
+/* Compact single-row Output Level Footer */
 .output-footer {
   flex-shrink: 0;
-  margin-top: 6px;
-  padding: 12px 16px 16px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px calc(6px + env(safe-area-inset-bottom, 0px)) 12px;
   background: var(--surface);
-  border-top: 2px solid var(--border);
-  touch-action: none;
+  border-top: 1px solid var(--border-strong);
+  touch-action: manipulation;
 }
 
-.output-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 8px;
+.output-label {
   font-size: 13px;
   font-weight: 700;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-#output-level-value {
-  color: var(--accent);
+.output-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.output-step-btn {
+  min-width: 38px;
+  height: 34px;
+  padding: 0 10px;
   font-size: 15px;
-  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
 }
 
-.output-slider {
-  width: 100%;
-  height: 32px;
-  margin: 0;
-  accent-color: var(--accent);
+.output-value-label {
+  min-width: 38px;
+  text-align: center;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Remote Tab */
@@ -548,7 +794,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 12px;
+  gap: 8px;
+  padding: 10px 10px 10px 12px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -559,57 +806,37 @@ html, body {
   border-color: var(--accent);
 }
 
+.song-item-info {
+  flex: 1;
+  min-width: 0;
+}
+
 .song-item-title {
   font-size: 15px;
   font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .song-item-meta {
   font-size: 12px;
   color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.field-row {
-  display: flex;
-  gap: 8px;
-}
-
-.field-label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.song-delete-btn {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
   font-size: 12px;
-  color: var(--muted);
-  flex: 1;
-}
-
-.field-label.small {
-  max-width: 110px;
-}
-
-.field-label input,
-.field-label textarea {
-  width: 100%;
-  padding: 9px 10px;
-  background: #0d1017;
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font-size: 14px;
-  font-family: inherit;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.editor-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-}
-
-.spacer {
-  flex: 1;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .primary-btn, .secondary-btn, .danger-btn {

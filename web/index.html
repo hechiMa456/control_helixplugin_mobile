@@ -42,16 +42,22 @@
             <line x1="12" y1="13" x2="12" y2="21" />
           </svg>
         </button>
-        <button id="btn-open-songs" class="song-select-btn" type="button">
-          <span id="current-song-title">曲を選択</span>
-          <span class="chevron">▾</span>
-        </button>
-        <div class="speed-controls">
-          <button id="btn-speed-down" class="mini-btn" type="button" aria-label="遅く">－</button>
-          <span id="speed-label" class="speed-label">10</span>
-          <button id="btn-speed-up" class="mini-btn" type="button" aria-label="速く">＋</button>
-          <button id="btn-speed-save" class="mini-btn accent" type="button">保存</button>
+        <div class="live-toolbar-scroll">
+          <button id="btn-open-songs" class="song-select-btn" type="button">
+            <span id="current-song-title">曲を選択</span>
+            <span class="chevron">▾</span>
+          </button>
+          <div id="toolbar-meta-inputs" class="toolbar-meta-inputs hidden">
+            <input id="edit-song-title" class="editor-input title-input" type="text" placeholder="曲名（必須）" aria-label="曲名" autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <input id="edit-song-artist" class="editor-input artist-input" type="text" placeholder="アーティスト（任意）" aria-label="アーティスト" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </div>
+          <div class="speed-controls">
+            <button id="btn-speed-down" class="mini-btn" type="button" aria-label="遅く">－</button>
+            <span id="speed-label" class="speed-label">10</span>
+            <button id="btn-speed-up" class="mini-btn" type="button" aria-label="速く">＋</button>
+          </div>
         </div>
+        <button id="btn-toggle-mode" class="mini-btn accent mode-toggle-btn" type="button" aria-pressed="false">編集</button>
       </div>
 
       <div id="scroll-status-bar" class="scroll-status-bar">
@@ -63,21 +69,26 @@
         <div id="lyrics-content" class="lyrics-content"></div>
       </main>
 
-      <!-- Separated bottom Output Level slider (CC#22) -->
-      <footer class="output-footer">
-        <div class="output-header">
-          <label for="output-level-slider">Output Level (CC#22)</label>
-          <span id="output-level-value">100</span>
+      <!-- Inline ChordWiki editor panel (replaces viewport & output footer while editing) -->
+      <section id="lyrics-editor-panel" class="lyrics-editor-panel hidden" aria-label="歌詞・コード編集">
+        <div id="editor-status" class="editor-status hidden" role="status"></div>
+        <textarea
+          id="edit-song-body"
+          class="editor-textarea"
+          placeholder="[Am]歌詞テキスト…&#10;{ci:Bass out}&#10;{soc}&#10;[F]サビの歌詞…&#10;{eoc}"
+          spellcheck="false"
+          aria-label="歌詞・コード（ChordWiki形式）"
+        ></textarea>
+      </section>
+
+      <!-- Compact single-row Output Level control (CC#22) -->
+      <footer class="output-footer" aria-label="Output Level (CC#22)">
+        <span class="output-label">Output Level (CC#22)</span>
+        <div class="output-controls">
+          <button id="btn-output-down" class="mini-btn output-step-btn" type="button" aria-label="Output Levelを下げる">－</button>
+          <span id="output-level-value" class="output-value-label">100</span>
+          <button id="btn-output-up" class="mini-btn output-step-btn" type="button" aria-label="Output Levelを上げる">＋</button>
         </div>
-        <input
-          id="output-level-slider"
-          class="output-slider"
-          type="range"
-          min="0"
-          max="127"
-          step="1"
-          value="100"
-        />
       </footer>
     </section>
 
@@ -116,51 +127,20 @@
     </div>
   </div>
 
-  <!-- Song Picker & Editor Modal -->
-  <div id="song-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <!-- Song Picker Modal -->
+  <div id="song-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="曲リスト">
     <div class="modal-card">
       <div class="modal-header">
         <h2 id="modal-title">曲リスト</h2>
         <button id="btn-close-modal" class="mini-btn" type="button">✕</button>
       </div>
 
-      <!-- List View -->
       <div id="song-list-view" class="modal-body">
         <div class="modal-actions-top">
           <button id="btn-new-song" class="primary-btn" type="button">＋ 新規追加</button>
-          <button id="btn-edit-current" class="secondary-btn" type="button">現在の曲を編集</button>
         </div>
         <ul id="song-list" class="song-list"></ul>
       </div>
-
-      <!-- Editor View -->
-      <form id="song-editor-view" class="modal-body hidden">
-        <input type="hidden" id="edit-song-id" />
-        <label class="field-label">
-          曲名
-          <input id="edit-song-title" type="text" required placeholder="例: サンプル曲" />
-        </label>
-        <div class="field-row">
-          <label class="field-label">
-            アーティスト
-            <input id="edit-song-artist" type="text" placeholder="任意" />
-          </label>
-          <label class="field-label small">
-            スクロール速度
-            <input id="edit-song-speed" type="number" min="5" max="20" step="1" value="10" />
-          </label>
-        </div>
-        <label class="field-label">
-          歌詞・コード（ChordWiki / [Am] 形式・コピペ両対応）
-          <textarea id="edit-song-body" rows="10" placeholder="[Am]歌詞テキスト..."></textarea>
-        </label>
-        <div class="editor-actions">
-          <button id="btn-delete-song" class="danger-btn" type="button">削除</button>
-          <div class="spacer"></div>
-          <button id="btn-cancel-edit" class="secondary-btn" type="button">戻る</button>
-          <button id="btn-save-song" class="primary-btn" type="submit">保存</button>
-        </div>
-      </form>
     </div>
   </div>
 

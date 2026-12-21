@@ -38,12 +38,24 @@ const tabBtnLive = document.getElementById("tab-btn-live");
 const tabBtnRemote = document.getElementById("tab-btn-remote");
 const tabLivePanel = document.getElementById("tab-live");
 const tabRemotePanel = document.getElementById("tab-remote");
-const outputSlider = document.getElementById("output-level-slider");
+const btnOutputDown = document.getElementById("btn-output-down");
+const btnOutputUp = document.getElementById("btn-output-up");
 const outputValueLabel = document.getElementById("output-level-value");
+
+const MIN_OUTPUT_LEVEL = 0;
+const MAX_OUTPUT_LEVEL = 127;
+const HOLD_DELAY_MS = 350;
+const HOLD_INTERVAL_SLOW_MS = 90;
+const HOLD_INTERVAL_FAST_MS = 45;
+const HOLD_FAST_AFTER_TICKS = 8;
 
 let ws = null;
 let currentTab = "live";
-let isSliderDragging = false;
+let currentOutputLevel = 100;
+let isHoldingOutput = false;
+let outputHoldDelayTimer = null;
+let outputHoldRepeatTimer = null;
+let outputHoldTicks = 0;
 let lastLevelSentAt = 0;
 let pendingLevelTimer = null;
 
@@ -79,11 +91,13 @@ function setActiveTab(tab) {
   tabRemotePanel.classList.toggle("active", isRemote);
 
   if (isRemote) {
+    stopOutputHold();
     liveTab.stopAutoScroll();
     liveTab.setTunerOpen(false);
     remoteTab.onActivate();
   } else {
     remoteTab.onDeactivate();
+    liveTab.onActivate();
   }
   sendJson({ type: "set_tab", tab: currentTab });
 }
@@ -96,9 +110,20 @@ function setBadge(el, online) {
   el.classList.toggle("offline", !online);
 }
 
+function clampOutputLevel(val) {
+  return Math.max(MIN_OUTPUT_LEVEL, Math.min(MAX_OUTPUT_LEVEL, Math.round(Number(val) || 0)));
+}
+
+function setOutputLevelUi(val) {
+  currentOutputLevel = clampOutputLevel(val);
+  outputValueLabel.textContent = String(currentOutputLevel);
+  if (btnOutputDown) btnOutputDown.disabled = currentOutputLevel <= MIN_OUTPUT_LEVEL;
+  if (btnOutputUp) btnOutputUp.disabled = currentOutputLevel >= MAX_OUTPUT_LEVEL;
+}
+
 function sendOutputLevel(val, immediate = false) {
-  const level = Math.max(0, Math.min(127, Number(val) || 0));
-  outputValueLabel.textContent = String(level);
+  const level = clampOutputLevel(val);
+  setOutputLevelUi(level);
 
   const now = performance.now();
   if (immediate || now - lastLevelSentAt >= 35) {
@@ -112,28 +137,97 @@ function sendOutputLevel(val, immediate = false) {
     pendingLevelTimer = setTimeout(() => {
       pendingLevelTimer = null;
       lastLevelSentAt = performance.now();
-      sendJson({ type: "output_level", value: Number(outputSlider.value) });
+      sendJson({ type: "output_level", value: currentOutputLevel });
     }, 35);
   }
 }
 
-outputSlider.addEventListener("pointerdown", () => {
-  isSliderDragging = true;
-});
-outputSlider.addEventListener("pointerup", () => {
-  isSliderDragging = false;
-  sendOutputLevel(outputSlider.value, true);
-});
-outputSlider.addEventListener("pointercancel", () => {
-  isSliderDragging = false;
-});
-outputSlider.addEventListener("input", () => {
-  sendOutputLevel(outputSlider.value, false);
-});
-outputSlider.addEventListener("change", () => {
-  isSliderDragging = false;
-  sendOutputLevel(outputSlider.value, true);
-});
+function stepOutputLevel(delta) {
+  const next = clampOutputLevel(currentOutputLevel + delta);
+  if (next === currentOutputLevel) {
+    return false;
+  }
+  sendOutputLevel(next, false);
+  return true;
+}
+
+function stopOutputHold({ flush = false } = {}) {
+  const wasHolding = isHoldingOutput;
+  isHoldingOutput = false;
+  outputHoldTicks = 0;
+  if (outputHoldDelayTimer) {
+    clearTimeout(outputHoldDelayTimer);
+    outputHoldDelayTimer = null;
+  }
+  if (outputHoldRepeatTimer) {
+    clearTimeout(outputHoldRepeatTimer);
+    outputHoldRepeatTimer = null;
+  }
+  if (flush && wasHolding) {
+    sendOutputLevel(currentOutputLevel, true);
+  }
+}
+
+function scheduleHoldRepeat(delta) {
+  if (!isHoldingOutput) return;
+  const interval = outputHoldTicks >= HOLD_FAST_AFTER_TICKS
+    ? HOLD_INTERVAL_FAST_MS
+    : HOLD_INTERVAL_SLOW_MS;
+  outputHoldRepeatTimer = setTimeout(() => {
+    outputHoldRepeatTimer = null;
+    if (!isHoldingOutput) return;
+    outputHoldTicks += 1;
+    if (!stepOutputLevel(delta)) {
+      stopOutputHold({ flush: true });
+      return;
+    }
+    scheduleHoldRepeat(delta);
+  }, interval);
+}
+
+function bindOutputStepButton(btn, delta) {
+  if (!btn) return;
+  btn.addEventListener("contextmenu", (e) => e.preventDefault());
+  btn.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (btn.disabled) return;
+    e.preventDefault();
+    stopOutputHold();
+    isHoldingOutput = true;
+    outputHoldTicks = 0;
+    try {
+      btn.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+    if (!stepOutputLevel(delta)) {
+      stopOutputHold();
+      return;
+    }
+    outputHoldDelayTimer = setTimeout(() => {
+      outputHoldDelayTimer = null;
+      if (!isHoldingOutput) return;
+      scheduleHoldRepeat(delta);
+    }, HOLD_DELAY_MS);
+  });
+  const endHold = () => stopOutputHold({ flush: true });
+  btn.addEventListener("pointerup", endHold);
+  btn.addEventListener("pointercancel", endHold);
+  btn.addEventListener("pointerleave", endHold);
+  // Keyboard activation (Enter / Space)
+  btn.addEventListener("click", (e) => {
+    if (e.detail !== 0 || btn.disabled) return;
+    if (stepOutputLevel(delta)) {
+      sendOutputLevel(currentOutputLevel, true);
+    }
+  });
+}
+
+bindOutputStepButton(btnOutputDown, -1);
+bindOutputStepButton(btnOutputUp, 1);
+
+window.addEventListener("blur", () => stopOutputHold({ flush: true }));
+setOutputLevelUi(currentOutputLevel);
 
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -166,9 +260,8 @@ function connectWebSocket() {
           if (typeof data.tuner_open === "boolean") {
             liveTab.setTunerOpen(currentTab === "live" && data.tuner_open);
           }
-          if (!isSliderDragging && typeof data.output_level === "number") {
-            outputSlider.value = String(data.output_level);
-            outputValueLabel.textContent = String(data.output_level);
+          if (!isHoldingOutput && typeof data.output_level === "number") {
+            setOutputLevelUi(data.output_level);
           }
           if (data.window) {
             remoteTab.setSourceSize(data.window.width, data.window.height);
@@ -190,6 +283,7 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
+    stopOutputHold();
     setBadge(wsBadge, false);
     setBadge(midiInBadge, false);
     setBadge(midiOutBadge, false);
