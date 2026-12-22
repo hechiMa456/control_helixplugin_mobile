@@ -161,16 +161,6 @@ async def async_main() -> None:
         await asyncio.sleep(0.5)
     print(f"[Startup] device check: OUT={out_ok} IN={in_ok} IF={audio_ok}")
 
-    # 2. Start and align SAVIHost (Helix Stadium Native) + detect tuner button
-    window_manager.start_and_align_stadium()
-
-    # 3. Start MIDI listener/router (with background auto-reconnect)
-    midi_handler.start()
-
-    # 4. Start HTTP + WebSocket server
-    await web_server.start(host=config.WEB_HOST, port=config.WEB_PORT)
-    print("ControlGUI V0.0 is running. Press Ctrl+C to stop.")
-
     stop_event = asyncio.Event()
 
     def _request_stop(*_args: object) -> None:
@@ -186,10 +176,33 @@ async def async_main() -> None:
         except (ValueError, OSError):
             pass
 
+    async def _run_startup_align() -> None:
+        await loop.run_in_executor(None, window_manager.start_and_align_stadium)
+
     try:
+        # 2. Start MIDI listener/router and HTTP + WebSocket server without blocking on SAVIHost cold boot
+        midi_handler.start()
+        await web_server.start(host=config.WEB_HOST, port=config.WEB_PORT)
+        print("ControlGUI V0.0 is running. Press Ctrl+C to stop.")
+
+        # 3. Launch and align SAVIHost (Helix Stadium Native) + detect tuner button in background
+        print("[Startup] launching/aligning SAVIHost in background...")
+        startup_align_task = asyncio.create_task(_run_startup_align())
+        bg_tasks.add(startup_align_task)
+
+        def _align_done(t: asyncio.Task) -> None:
+            bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    print(f"[Startup] SAVIHost align error: {exc}")
+
+        startup_align_task.add_done_callback(_align_done)
+
         await stop_event.wait()
     finally:
         shutting_down = True
+        window_manager.cancel_pending_align()
         window_manager.set_tuner_state_callback(None)
         midi_handler.stop()
         for task in list(bg_tasks):

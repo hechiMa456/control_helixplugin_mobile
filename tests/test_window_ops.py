@@ -10,7 +10,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PIL import Image, ImageDraw
 
 from window_manager import WindowManager
-from window_ops.image_recognition import _template_cache, detect_tuner_popover, find_tuner_button
+from window_ops.image_recognition import (
+    _template_cache,
+    detect_plugin_bounds,
+    detect_tuner_popover,
+    find_resize_handle,
+    find_tuner_button,
+)
 from window_ops.screen_capture import encode_jpeg
 from window_ops.window_locator import find_target_info
 
@@ -200,6 +206,38 @@ class TestWindowOps(unittest.TestCase):
             mock_txt.assert_called_once_with("Hi")
             mock_key.assert_called_once_with("enter")
             mock_activate.assert_not_called()
+
+    def test_detect_plugin_bounds_on_wide_canvas(self) -> None:
+        # 2560x1400 client area containing a 985x1033 dark plugin UI (width < canvas/2)
+        img = Image.new("RGB", (2560, 1400), (240, 240, 240))
+        ImageDraw.Draw(img).rectangle([0, 0, 984, 1032], fill=(24, 24, 24))
+        self.assertEqual(detect_plugin_bounds(img), (985, 1033))
+
+    def test_detect_plugin_bounds_and_handle_on_tall_portrait_canvas(self) -> None:
+        # 1424x1881 portrait virtual display client area containing a 1265x1020 plugin UI
+        img = Image.new("RGB", (1424, 1881), (240, 240, 240))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 1264, 1019], fill=(24, 24, 24))
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            draw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        self.assertEqual(detect_plugin_bounds(img), (1265, 1020))
+        found = find_resize_handle(img)
+        self.assertIsNotNone(found)
+        hx, hy, pw, ph = found
+        self.assertEqual((pw, ph), (1265, 1020))
+        self.assertAlmostEqual(hx, 1257, delta=4)
+        self.assertAlmostEqual(hy, 1009, delta=4)
+
+        # Even if PrintWindow leaves empty SAVIHost area dark/black, explicit plugin_bounds finds handle
+        dark_bg = Image.new("RGB", (1424, 1881), (0, 0, 0))
+        ddraw = ImageDraw.Draw(dark_bg)
+        ddraw.rectangle([0, 0, 984, 1011], fill=(24, 24, 24))
+        for dx, dy in [(969, 1004), (974, 1004), (979, 1004), (974, 999), (979, 999), (979, 994)]:
+            ddraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+        found_exact = find_resize_handle(dark_bg, plugin_bounds=(985, 1012))
+        self.assertIsNotNone(found_exact)
+        self.assertEqual((found_exact[2], found_exact[3]), (985, 1012))
 
 
 if __name__ == "__main__":

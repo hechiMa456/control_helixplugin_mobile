@@ -353,6 +353,331 @@ class TestWindowManager(unittest.TestCase):
             flags = [call.args[2] for call in mock_send.call_args_list]
             self.assertNotIn(MOUSEEVENTF_LEFTDOWN, flags)
 
+    def test_align_waits_for_resize_handle_and_marks_aligned(self) -> None:
+        wm = WindowManager()
+        blank = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        with_plugin = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        draw = ImageDraw.Draw(with_plugin)
+        draw.rectangle([0, 0, 1264, 1019], fill=(24, 24, 24))
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            draw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        resized = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        ImageDraw.Draw(resized).rectangle([0, 0, 984, 1032], fill=(24, 24, 24))
+
+        set_pos_calls = []
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1072), (0, 0, 1920, 1080), (0, 0, 1001, 1072)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1904, 1041), (0, 0, 1904, 1041), (0, 0, 985, 1033)]),
+            patch("window_manager.win32gui.ClientToScreen", return_value=(8, 31)),
+            patch("window_manager.win32gui.SetWindowPos", side_effect=lambda *args: set_pos_calls.append(args)),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1920, 1080)),
+            patch.object(wm, "_capture_client_image", side_effect=[blank, with_plugin, resized, resized]),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=2.0)
+
+        self.assertTrue(ok)
+        self.assertTrue(wm._is_aligned)
+        self.assertEqual(wm._aligned_client_size, (985, 1033))
+        mock_drag.assert_called_once()
+        # Trim call should shrink SAVIHost to final plugin + chrome (985+16, 1033+39)
+        self.assertIn((1001, 1072), [(c[4], c[5]) for c in set_pos_calls])
+
+    def test_align_returns_false_and_restores_when_handle_missing(self) -> None:
+        wm = WindowManager()
+        blank = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        set_pos_calls = []
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1072), (0, 0, 1920, 1080), (0, 0, 1001, 1072)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1904, 1041), (0, 0, 985, 1033)]),
+            patch("window_manager.win32gui.SetWindowPos", side_effect=lambda *args: set_pos_calls.append(args)),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1920, 1080)),
+            patch.object(wm, "_capture_client_image", return_value=blank),
+            patch.object(wm, "_capture_mss_pil", return_value=blank),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "detect_and_cache_tuner_pos") as mock_tuner,
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=0.0)
+
+        self.assertFalse(ok)
+        self.assertFalse(wm._is_aligned)
+        mock_tuner.assert_not_called()
+        self.assertIn((1001, 1072), [(c[4], c[5]) for c in set_pos_calls])
+
+    def test_align_retries_drag_when_bounds_unchanged(self) -> None:
+        wm = WindowManager()
+        before = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        draw = ImageDraw.Draw(before)
+        draw.rectangle([0, 0, 1264, 1019], fill=(24, 24, 24))
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            draw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        after = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        ImageDraw.Draw(after).rectangle([0, 0, 984, 1032], fill=(24, 24, 24))
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1072), (0, 0, 1920, 1080), (0, 0, 1001, 1072)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1904, 1041), (0, 0, 1904, 1041), (0, 0, 985, 1033)]),
+            patch("window_manager.win32gui.ClientToScreen", return_value=(8, 31)),
+            patch("window_manager.win32gui.SetWindowPos"),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1920, 1080)),
+            # initial handle, attempt 1 unchanged (x2), retry handle, attempt 2 resized (x2)
+            patch.object(wm, "_capture_client_image", side_effect=[before, before, before, before, after, after]),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_drag.call_count, 2)
+        self.assertEqual(mock_drag.call_args_list[0].kwargs.get("steps"), 12)
+        self.assertEqual(mock_drag.call_args_list[1].kwargs.get("steps"), 16)
+
+    def test_align_falls_back_to_mss_when_printwindow_returns_none(self) -> None:
+        wm = WindowManager()
+        before = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        draw = ImageDraw.Draw(before)
+        draw.rectangle([0, 0, 1264, 1019], fill=(24, 24, 24))
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            draw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        after = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        ImageDraw.Draw(after).rectangle([0, 0, 984, 1032], fill=(24, 24, 24))
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1072), (0, 0, 1920, 1080), (0, 0, 1001, 1072)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1904, 1041), (0, 0, 1904, 1041), (0, 0, 985, 1033)]),
+            patch("window_manager.win32gui.ClientToScreen", return_value=(8, 31)),
+            patch("window_manager.win32gui.SetWindowPos"),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1920, 1080)),
+            patch("window_manager.get_main_target_rect", return_value=(8, 31, 1904, 1041)),
+            patch.object(wm, "_capture_client_image", return_value=None),
+            patch.object(wm, "_capture_mss_pil", side_effect=[before, after, after]),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=1.0)
+
+        self.assertTrue(ok)
+        mock_drag.assert_called_once()
+
+    def test_start_and_align_no_double_launch_and_retries_align(self) -> None:
+        wm = WindowManager()
+        notified = []
+        wm.set_tuner_state_callback(lambda: notified.append(True))
+
+        with (
+            patch.object(wm, "find_stadium_hwnd", side_effect=[None, None, 100, 100, 100]),
+            patch.object(wm, "is_stadium_running", return_value=True),
+            patch("window_manager.launch_stadium_process") as mock_launch,
+            patch("window_manager.win32gui.GetWindowRect", return_value=(0, 0, 1001, 1072)),
+            patch.object(wm, "align_stadium_window", side_effect=[False, True]) as mock_align,
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+        ):
+            ok = wm.start_and_align_stadium(timeout=5.0)
+
+        self.assertTrue(ok)
+        mock_launch.assert_not_called()
+        self.assertEqual(mock_align.call_count, 2)
+        self.assertEqual(notified, [True])
+
+    def test_start_and_align_stops_when_cancelled(self) -> None:
+        wm = WindowManager()
+        wm.cancel_pending_align()
+        with patch("window_manager.launch_stadium_process") as mock_launch:
+            self.assertFalse(wm.start_and_align_stadium(timeout=5.0))
+        mock_launch.assert_not_called()
+
+    def test_async_main_schedules_background_align_task(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        import main as app_main
+
+        align_ran = []
+
+        class _FakeWM:
+            def set_tuner_state_callback(self, _cb):
+                pass
+
+            def start_loopmidi(self):
+                return True
+
+            def get_audio_status(self, force_refresh=False):
+                return True
+
+            def start_and_align_stadium(self):
+                align_ran.append(True)
+                return True
+
+            def cancel_pending_align(self):
+                pass
+
+        class _FakeMidi:
+            def __init__(self, **_kwargs):
+                pass
+
+            def wait_for_ports(self, timeout=0.5):
+                return (True, True)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        class _FakeWeb:
+            def __init__(self, **_kwargs):
+                self.start = AsyncMock(return_value=8080)
+                self.stop = AsyncMock()
+                self.broadcast_state = AsyncMock()
+
+        async def _run():
+            orig_event_cls = asyncio.Event
+
+            class _AutoStopEvent(orig_event_cls):
+                async def wait(self):
+                    await asyncio.sleep(0.05)
+                    return True
+
+            with (
+                patch.object(app_main, "enable_dpi_awareness"),
+                patch.object(app_main, "WindowManager", _FakeWM),
+                patch.object(app_main, "MidiHandler", _FakeMidi),
+                patch.object(app_main, "WebServer", _FakeWeb),
+                patch.object(app_main, "SongsManager", MagicMock()),
+                patch.object(app_main.asyncio, "Event", _AutoStopEvent),
+            ):
+                await app_main.async_main()
+
+        asyncio.run(_run())
+        self.assertEqual(align_ran, [True])
+
+    def test_align_reexpands_when_savihost_snaps_back_during_startup(self) -> None:
+        wm = WindowManager()
+        # First capture is still clipped at SAVIHost's saved 985x1033 size (with scrollbar margin)
+        clipped = Image.new("RGB", (985, 1033), (240, 240, 240))
+        cdraw = ImageDraw.Draw(clipped)
+        cdraw.rectangle([0, 0, 967, 1015], fill=(24, 24, 24))
+        for dx, dy in [(952, 1008), (957, 1008), (962, 1008), (957, 1003), (962, 1003), (962, 998)]:
+            cdraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        # After re-expand, capture is full 1904x1041 showing the real 1265x1020 plugin
+        expanded = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        edraw = ImageDraw.Draw(expanded)
+        edraw.rectangle([0, 0, 1264, 1019], fill=(24, 24, 24))
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            edraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        resized = Image.new("RGB", (1904, 1041), (240, 240, 240))
+        ImageDraw.Draw(resized).rectangle([0, 0, 984, 1032], fill=(24, 24, 24))
+
+        set_pos_calls = []
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1072), (0, 0, 1920, 1080), (0, 0, 1001, 1072)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1904, 1041), (0, 0, 1904, 1041), (0, 0, 985, 1033)]),
+            patch("window_manager.win32gui.ClientToScreen", return_value=(8, 31)),
+            patch("window_manager.win32gui.SetWindowPos", side_effect=lambda *args: set_pos_calls.append(args)),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1920, 1080)),
+            patch("window_manager.get_plugin_child_size", side_effect=[(1265, 1020), (1265, 1020), (985, 1033), (985, 1033)]),
+            patch.object(wm, "_capture_client_image", side_effect=[clipped, expanded, resized, resized]),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=2.0)
+
+        self.assertTrue(ok)
+        mock_drag.assert_called_once()
+        # Should have expanded twice (initial + re-expand after seeing clipped 985x1033 capture)
+        expand_calls = [c for c in set_pos_calls if (c[4], c[5]) == (1920, 1080)]
+        self.assertEqual(len(expand_calls), 2)
+
+    def test_align_accepts_savihost_capped_to_plugin_size_on_portrait_monitor(self) -> None:
+        wm = WindowManager()
+        # On a 1440x1920 portrait monitor, SAVIHost CheckMaxSize caps client to 1265x1020
+        before = Image.new("RGB", (1265, 1020), (24, 24, 24))
+        bdraw = ImageDraw.Draw(before)
+        for dx, dy in [(1249, 1012), (1254, 1012), (1259, 1012), (1254, 1007), (1259, 1007), (1259, 1002)]:
+            bdraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        after = Image.new("RGB", (985, 1873), (24, 24, 24))
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1281, 1059), (0, 0, 1281, 1059), (0, 0, 1001, 1912)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1265, 1020), (0, 0, 985, 1873), (0, 0, 985, 1873)]),
+            patch("window_manager.win32gui.ClientToScreen", return_value=(8, 31)),
+            patch("window_manager.win32gui.SetWindowPos"),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1440, 1920)),
+            patch("window_manager.get_plugin_child_size", side_effect=[(1265, 1020), (985, 1873), (985, 1873)]),
+            patch.object(wm, "_capture_client_image", side_effect=[before, after, after]),
+            patch.object(wm, "_activate_stadium", return_value=True),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.015)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(wm._aligned_client_size, (985, 1873))
+        mock_drag.assert_called_once()
+
+    def test_align_skips_drag_when_already_at_portrait_min_width(self) -> None:
+        wm = WindowManager()
+        already = Image.new("RGB", (985, 1873), (24, 24, 24))
+        adraw = ImageDraw.Draw(already)
+        for dx, dy in [(969, 1865), (974, 1865), (979, 1865), (974, 1860), (979, 1860), (979, 1855)]:
+            adraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1912), (0, 0, 1001, 1912), (0, 0, 1001, 1912)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 985, 1873), (0, 0, 985, 1873), (0, 0, 985, 1873)]),
+            patch("window_manager.win32gui.SetWindowPos"),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1440, 1920)),
+            patch("window_manager.get_plugin_child_size", return_value=(985, 1873)),
+            patch.object(wm, "_capture_client_image", return_value=already),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.015)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(wm._aligned_client_size, (985, 1873))
+        mock_drag.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

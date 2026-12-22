@@ -159,6 +159,33 @@ def find_stadium_hwnd() -> Optional[int]:
     return candidates[0][1]
 
 
+def get_plugin_child_size(hwnd: Optional[int]) -> Optional[Tuple[int, int]]:
+    """Return exact (width, height) of the embedded VST3 plugin child window (e.g., XGWINDOW-*)."""
+    if not hwnd:
+        return None
+    found: list[Tuple[int, int]] = []
+
+    def _child_cb(ch: int, _lp: int) -> bool:
+        try:
+            if not win32gui.IsWindowVisible(ch):
+                return True
+            cls = win32gui.GetClassName(ch) or ""
+            if cls.startswith("XGWINDOW"):
+                cl, ct, cr, cb = win32gui.GetClientRect(ch)
+                w, h = cr - cl, cb - ct
+                if w >= 200 and h >= 200:
+                    found.append((w, h))
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumChildWindows(hwnd, _child_cb, 0)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
 def get_main_target_rect(hwnd: Optional[int]) -> Optional[Tuple[int, int, int, int]]:
     """Return (left, top, width, height) of the main SAVIHost window client/frame region."""
     if not hwnd or win32gui.IsIconic(hwnd):

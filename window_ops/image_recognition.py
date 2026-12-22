@@ -40,15 +40,23 @@ def detect_plugin_bounds(img: Image.Image) -> Tuple[int, int]:
     w, h = gray.size
     px = gray.load()
 
+    # Sample the upper plugin band (anchored at top-left) so tall portrait canvases
+    # where plug_h < h still detect plug_w accurately before measuring plug_h.
+    y_start = min(20, max(0, h // 10))
+    y_end = min(h, max(y_start + 1, min(h - 20, max(360, h // 4))))
+    y_step = max(1, (y_end - y_start) // 20)
+
+    min_x = max(0, min(w // 2, 200))
     plug_w = w
-    for x in range(w - 1, w // 2, -1):
-        samples = [px[x, y] for y in range(max(0, h // 4), max(1, h - 20), max(1, h // 20))]
+    for x in range(w - 1, min_x, -1):
+        samples = [px[x, y] for y in range(y_start, y_end, y_step)]
         if samples and sum(1 for v in samples if v < 100) >= len(samples) * 0.6:
             plug_w = x + 1
             break
 
+    min_y = max(0, min(h // 2, 200))
     plug_h = h
-    for y in range(h - 1, h // 2, -1):
+    for y in range(h - 1, min_y, -1):
         samples = [px[x, y] for x in range(20, max(21, min(plug_w, w) - 20), max(1, plug_w // 20))]
         if samples and sum(1 for v in samples if v < 100) >= len(samples) * 0.6:
             plug_h = y + 1
@@ -57,12 +65,19 @@ def detect_plugin_bounds(img: Image.Image) -> Tuple[int, int]:
     return (plug_w, plug_h)
 
 
-def find_resize_handle(img: Image.Image) -> Optional[Tuple[int, int, int, int]]:
+def find_resize_handle(
+    img: Image.Image,
+    plugin_bounds: Optional[Tuple[int, int]] = None,
+) -> Optional[Tuple[int, int, int, int]]:
     """Locate Helix Stadium Native's bottom-right ':::' resize handle.
 
     Returns (handle_x, handle_y, plugin_w, plugin_h) in image coordinates, or None if not found.
     """
-    plug_w, plug_h = detect_plugin_bounds(img)
+    if plugin_bounds is not None:
+        plug_w = min(img.size[0], int(plugin_bounds[0]))
+        plug_h = min(img.size[1], int(plugin_bounds[1]))
+    else:
+        plug_w, plug_h = detect_plugin_bounds(img)
     if plug_w < 100 or plug_h < 100:
         return None
 

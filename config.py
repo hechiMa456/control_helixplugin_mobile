@@ -25,7 +25,7 @@ AUX_DIALOG_EXE_NAMES = ("zmuac2audiocp.exe",)
 WINDOW_TARGET_POS = (0, 0)
 WINDOW_AUTO_RESIZE = True
 WINDOW_MAX_PORTRAIT = True  # Maximize height to monitor work area & drag width to plugin minimum
-WINDOW_MIN_WIDTH_TARGET = 300  # Drag goal (clamped by plugin's own minimum width)
+WINDOW_MIN_WIDTH_TARGET = 980  # Just below Helix Stadium Native's 985px min width (avoids unnecessary drag when already aligned)
 WINDOW_TARGET_CLIENT_SIZE = (980, 1080)  # Used only when WINDOW_MAX_PORTRAIT is False
 CAPTURE_CLIENT_AREA_ONLY = True
 CAPTURE_USE_PRINT_WINDOW = False
@@ -63,8 +63,11 @@ WEB_PORT = 8080
 STREAM_FPS = 12
 STREAM_JPEG_QUALITY = 65
 
-# Startup waits (seconds)
+# Startup waits and alignment retries (seconds)
 LOOPMIDI_WAIT_TIMEOUT = 6.0
-STADIUM_WAIT_TIMEOUT = 15.0
+STADIUM_WAIT_TIMEOUT = 60.0
+RESIZE_HANDLE_WAIT_TIMEOUT = 15.0
+ALIGN_RETRY_INTERVAL = 2.0
+ALIGN_MAX_ATTEMPTS = 3
 
 DEBUG_MODE = False

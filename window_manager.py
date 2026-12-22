@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
 from typing import Callable, Optional, Tuple
@@ -68,6 +69,7 @@ from window_ops.window_locator import (
     find_target_info,
     get_main_target_rect,
     get_pids_by_names,
+    get_plugin_child_size,
     is_audio_device_present,
     is_process_running,
     launch_stadium_process,
@@ -104,6 +106,9 @@ class WindowManager:
         self._input_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._audio_lock = threading.Lock()
+        self._align_lock = threading.Lock()
+        self._align_gen = 0
+        self._shutdown_event = threading.Event()
         self._capturer = ScreenCapturer()
 
         self._is_dragging = False
@@ -249,11 +254,154 @@ class WindowManager:
     def find_stadium_hwnd(self) -> Optional[int]:
         return find_stadium_hwnd()
 
+    def cancel_pending_align(self) -> None:
+        """Cancel any in-flight startup window wait or alignment retry loop."""
+        self._shutdown_event.set()
+        with self._state_lock:
+            self._align_gen += 1
+
+    def _is_align_cancelled(self, gen: Optional[int]) -> bool:
+        if self._shutdown_event.is_set():
+            return True
+        if gen is not None:
+            with self._state_lock:
+                return self._align_gen != gen
+        return False
+
+    def _sleep_interruptible(self, seconds: float, gen: Optional[int] = None) -> bool:
+        """Sleep up to seconds while reacting promptly to alignment cancellation."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._is_align_cancelled(gen):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.1, remaining))
+
     def _capture_client_image(self, hwnd: int) -> Optional[Image.Image]:
         return self._capturer.capture_client_image(hwnd)
 
+    def _capture_client_image_with_fallback(
+        self,
+        hwnd: int,
+        *,
+        activate_for_mss: bool = False,
+        prefer_mss: bool = False,
+    ) -> Optional[Image.Image]:
+        """Capture SAVIHost client area via PrintWindow, falling back to mss if unavailable."""
+        if not prefer_mss:
+            img = self._capture_client_image(hwnd)
+            if img is not None:
+                return img
+        rect = get_main_target_rect(hwnd)
+        if not rect:
+            return None
+        if activate_for_mss:
+            self._activate_stadium(target_hwnd=hwnd)
+            time.sleep(0.05)
+        return self._capture_mss_pil(rect)
+
     def _capture_mss_pil(self, rect: Tuple[int, int, int, int]) -> Optional[Image.Image]:
         return self._capturer.capture_mss_pil(rect)
+
+    @staticmethod
+    def _set_window_bounds(hwnd: int, x: int, y: int, width: int, height: int) -> None:
+        win32gui.SetWindowPos(
+            hwnd,
+            win32con.HWND_TOP,
+            x,
+            y,
+            width,
+            height,
+            win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+        )
+
+    @staticmethod
+    def _restore_if_needed(hwnd: int) -> None:
+        is_zoomed = False
+        try:
+            is_zoomed = bool(ctypes.windll.user32.IsZoomed(int(hwnd)))
+        except Exception:
+            pass
+        if win32gui.IsIconic(hwnd) or is_zoomed:
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.15)
+
+    def _wait_for_resize_handle(
+        self,
+        hwnd: int,
+        timeout: float,
+        *,
+        expand_rect: Optional[Tuple[int, int, int, int]] = None,
+        gen: Optional[int] = None,
+    ) -> Tuple[Optional[Image.Image], Optional[Tuple[int, int, int, int]]]:
+        """Poll until SAVIHost unclips the plugin and Helix Stadium Native renders its ':::' resize handle."""
+        if not self._sleep_interruptible(0.25, gen=gen):
+            return (None, None)
+        deadline = time.monotonic() + max(0.0, timeout)
+        last_img: Optional[Image.Image] = None
+        miss_count = 0
+        while True:
+            if self._is_align_cancelled(gen):
+                return (last_img, None)
+            use_mss_probe = miss_count >= 2 and miss_count % 4 == 2
+            img = self._capture_client_image_with_fallback(
+                hwnd,
+                activate_for_mss=True,
+                prefer_mss=use_mss_probe,
+            )
+            if img is not None:
+                last_img = img
+                child_bounds = get_plugin_child_size(hwnd)
+                # Only re-expand when the client area is genuinely clipping the embedded plugin
+                # (SAVIHost's CheckMaxSize may cap its own client size to the current plugin size).
+                is_clipped = child_bounds is not None and (
+                    img.size[0] < child_bounds[0] - 4 or img.size[1] < child_bounds[1] - 4
+                )
+                if is_clipped:
+                    if expand_rect is not None:
+                        self._set_window_bounds(hwnd, *expand_rect)
+                else:
+                    handle = find_resize_handle(img, plugin_bounds=child_bounds)
+                    if handle is None and child_bounds is not None:
+                        handle = find_resize_handle(img)
+                    if handle is not None:
+                        return (img, handle)
+            miss_count += 1
+            if time.monotonic() >= deadline:
+                return (last_img, None)
+            if not self._sleep_interruptible(0.25, gen=gen):
+                return (last_img, None)
+
+    def _wait_for_settled_bounds(
+        self,
+        hwnd: int,
+        *,
+        max_wait: float = 0.85,
+        gen: Optional[int] = None,
+    ) -> Tuple[Optional[Image.Image], Tuple[int, int]]:
+        """Wait briefly after a resize drag for plugin bounds to finish redrawing and stabilize."""
+        if not self._sleep_interruptible(0.25, gen=gen):
+            return (None, (0, 0))
+        deadline = time.monotonic() + max(0.0, max_wait)
+        prev_bounds: Optional[Tuple[int, int]] = None
+        last_img: Optional[Image.Image] = None
+        while True:
+            if self._is_align_cancelled(gen):
+                return (last_img, prev_bounds or (0, 0))
+            img = self._capture_client_image_with_fallback(hwnd, activate_for_mss=False)
+            if img is not None:
+                last_img = img
+                child_bounds = get_plugin_child_size(hwnd)
+                bounds = child_bounds if child_bounds is not None else detect_plugin_bounds(img)
+                if prev_bounds is not None and abs(bounds[0] - prev_bounds[0]) <= 4 and abs(bounds[1] - prev_bounds[1]) <= 4:
+                    return (img, bounds)
+                prev_bounds = bounds
+            if time.monotonic() >= deadline:
+                return (last_img, prev_bounds or (0, 0))
+            if not self._sleep_interruptible(0.15, gen=gen):
+                return (last_img, prev_bounds or (0, 0))
 
     def _drag_screen_points(self, start_xy: Tuple[int, int], end_xy: Tuple[int, int], steps: int = 12) -> None:
         """Drag smoothly between two physical screen coordinates using SendInput."""
@@ -271,6 +419,7 @@ class WindowManager:
             _send_mouse_input(a_sx, a_sy, MOUSEEVENTF_MOVE)
             time.sleep(0.03)
             _send_mouse_input(a_sx, a_sy, MOUSEEVENTF_LEFTDOWN)
+            time.sleep(0.04)
             for i in range(1, steps + 1):
                 t = i / steps
                 ix = sx + (ex - sx) * t
@@ -278,140 +427,311 @@ class WindowManager:
                 ax, ay = _to_abs(ix, iy)
                 _send_mouse_input(ax, ay, MOUSEEVENTF_MOVE)
                 time.sleep(0.015)
+            time.sleep(0.03)
             a_ex, a_ey = _to_abs(ex, ey)
             _send_mouse_input(a_ex, a_ey, MOUSEEVENTF_LEFTUP)
 
-    def align_stadium_window(self, hwnd: Optional[int] = None) -> bool:
+    def _activate_for_resize(self, hwnd: int, attempts: int = 2, gen: Optional[int] = None) -> bool:
+        for idx in range(max(1, attempts)):
+            if self._is_align_cancelled(gen):
+                return False
+            if self._activate_stadium(target_hwnd=hwnd):
+                return True
+            if idx + 1 < attempts and not self._sleep_interruptible(0.15, gen=gen):
+                return False
+        return False
+
+    def _resolve_missing_handle_size(
+        self,
+        hwnd: int,
+        img: Optional[Image.Image],
+        orig_size: Tuple[int, int],
+        cur_client: Tuple[int, int],
+        chrome_size: Tuple[int, int],
+    ) -> Tuple[int, int]:
+        cap_state = "ok" if img is not None else "none"
+        child_bounds = get_plugin_child_size(hwnd)
+        det_bounds = detect_plugin_bounds(img) if img is not None else None
+        print(
+            f"[Window] resize handle not found (capture={cap_state}, client={cur_client[0]}x{cur_client[1]}, "
+            f"child={child_bounds}, detected={det_bounds})"
+        )
+        chrome_w, chrome_h = chrome_size
+        if child_bounds is not None:
+            return (child_bounds[0] + chrome_w, child_bounds[1] + chrome_h)
+        if det_bounds is not None:
+            bw, bh = det_bounds
+            if bw >= 200 and bh >= 200 and (bw < cur_client[0] - 16 or bh < cur_client[1] - 16):
+                return (bw + chrome_w, bh + chrome_h)
+        return orig_size
+
+    def _perform_resize_drag(
+        self,
+        hwnd: int,
+        handle: Tuple[int, int, int, int],
+        target_size: Tuple[int, int],
+        wa: Tuple[int, int, int, int],
+        orig_size: Tuple[int, int],
+        gen: Optional[int],
+    ) -> Tuple[str, bool, Tuple[int, int]]:
+        """Drag plugin resize handle toward target_size with retry and post-drag verification."""
+        hx, hy, plug_w, plug_h = handle
+        target_w, target_h = target_size
+        wx, wy, wr, _wb = wa
+        wa_w = max(400, wr - wx)
+
+        if abs(plug_w - target_w) <= 16 and abs(plug_h - target_h) <= 16:
+            return ("ok", True, (plug_w, plug_h))
+
+        cur_hx, cur_hy, cur_pw, cur_ph = hx, hy, plug_w, plug_h
+        final_w, final_h = plug_w, plug_h
+        has_img_after = False
+        max_drag_attempts = 2
+
+        for attempt in range(1, max_drag_attempts + 1):
+            if not self._activate_for_resize(hwnd, attempts=2, gen=gen):
+                print("[Window] skipped resize drag because SAVIHost could not be brought to foreground")
+                self._set_window_bounds(hwnd, wx, wy, orig_size[0], orig_size[1])
+                return ("skipped", False, (final_w, final_h))
+
+            time.sleep(0.08)
+            if attempt > 1:
+                retry_img, retry_handle = self._wait_for_resize_handle(hwnd, 2.0, gen=gen)
+                if retry_handle is not None:
+                    cur_hx, cur_hy, cur_pw, cur_ph = retry_handle
+                    has_img_after = retry_img is not None
+                elif self._is_align_cancelled(gen):
+                    return ("cancelled", False, (final_w, final_h))
+
+            c_sx, c_sy = win32gui.ClientToScreen(hwnd, (0, 0))
+            start_pt = (c_sx + cur_hx, c_sy + cur_hy)
+            end_pt = (c_sx + target_w - (cur_pw - cur_hx), c_sy + target_h - (cur_ph - cur_hy))
+            self._drag_screen_points(start_pt, end_pt, steps=12 if attempt == 1 else 16)
+
+            img_after, (final_w, final_h) = self._wait_for_settled_bounds(hwnd, gen=gen)
+            if self._is_align_cancelled(gen):
+                return ("cancelled", False, (final_w, final_h))
+            has_img_after = img_after is not None
+            if not has_img_after:
+                final_w, final_h = cur_pw, cur_ph
+            print(
+                f"[Window] resize drag #{attempt}: wa={wa} before={cur_pw}x{cur_ph} "
+                f"target={target_w}x{target_h} drag={start_pt}->{end_pt} after={final_w}x{final_h}"
+            )
+
+            changed = has_img_after and (abs(final_w - cur_pw) > 8 or abs(final_h - cur_ph) > 8)
+            height_ok = has_img_after and abs(final_h - target_h) <= 8
+            wide_suspect = config.WINDOW_MAX_PORTRAIT and final_w >= max(int(wa_w * 0.55), target_w + 32)
+            if changed or (height_ok and not wide_suspect):
+                return ("ok", has_img_after, (final_w, final_h))
+
+            if attempt < max_drag_attempts:
+                print(f"[Window] resize drag did not change plugin size ({cur_pw}x{cur_ph}); retrying drag...")
+            else:
+                print(
+                    f"[Window] warning: resize drag did not reach target "
+                    f"(before={plug_w}x{plug_h}, after={final_w}x{final_h}, target={target_w}x{target_h})"
+                )
+
+        return ("failed", has_img_after, (final_w, final_h))
+
+    def _trim_window_margin(
+        self,
+        hwnd: int,
+        final_size: Tuple[int, int],
+        chrome_size: Tuple[int, int],
+        origin: Tuple[int, int],
+    ) -> None:
+        final_w, final_h = final_size
+        if final_w < 200 or final_h < 200:
+            return
+        cl2, ct2, cr2, cb2 = win32gui.GetClientRect(hwnd)
+        cur_cw2, cur_ch2 = cr2 - cl2, cb2 - ct2
+        if cur_cw2 - final_w > 4 or cur_ch2 - final_h > 4:
+            self._set_window_bounds(hwnd, origin[0], origin[1], final_w + chrome_size[0], final_h + chrome_size[1])
+            time.sleep(0.15)
+
+    def _wait_for_stadium_window(self, timeout: float, gen: Optional[int]) -> Optional[int]:
+        wait_start = time.monotonic()
+        deadline = wait_start + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            if self._is_align_cancelled(gen):
+                return None
+            candidate = self.find_stadium_hwnd()
+            if candidate:
+                try:
+                    l, t, r, b = win32gui.GetWindowRect(candidate)
+                    if (r - l) >= 100 and (b - t) >= 100:
+                        print(f"[SAVIHost] window detected after {time.monotonic() - wait_start:.1f}s")
+                        return candidate
+                except Exception:
+                    pass
+            if not self._sleep_interruptible(0.25, gen=gen):
+                return None
+        return None
+
+    def align_stadium_window(
+        self,
+        hwnd: Optional[int] = None,
+        *,
+        wait_for_handle: Optional[float] = None,
+        _gen: Optional[int] = None,
+    ) -> bool:
         """Restore, auto-resize via plugin bottom-right handle (if enabled), and align SAVIHost tightly."""
-        if hwnd is None:
-            hwnd = self.find_stadium_hwnd()
-        if not hwnd:
-            self._reset_aligned_state()
+        if self._is_align_cancelled(_gen):
             return False
 
-        self._reset_aligned_state()
-        resize_skipped = False
-        try:
-            if win32gui.IsIconic(hwnd):
-                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                time.sleep(0.15)
+        with self._align_lock:
+            if self._is_align_cancelled(_gen):
+                return False
+            if hwnd is None:
+                hwnd = self.find_stadium_hwnd()
+            if not hwnd:
+                self._reset_aligned_state()
+                return False
 
-            wa = get_work_area(hwnd)
-            wx, wy, wr, wb = wa
-            wa_w = max(400, wr - wx)
-            wa_h = max(400, wb - wy)
+            self._reset_aligned_state()
+            resize_skipped = False
+            resize_failed = False
+            handle_timeout = (
+                config.RESIZE_HANDLE_WAIT_TIMEOUT if wait_for_handle is None else max(0.0, float(wait_for_handle))
+            )
+            try:
+                self._restore_if_needed(hwnd)
 
-            if config.WINDOW_AUTO_RESIZE:
-                # Expand SAVIHost up to work area so scrollbars clear and CheckMaxSize wraps plugin cleanly
+                wl0, wt0, wr0, wb0 = win32gui.GetWindowRect(hwnd)
+                orig_size = (max(1, wr0 - wl0), max(1, wb0 - wt0))
+
+                wa = get_work_area(hwnd)
+                wx, wy, wr, wb = wa
+                wa_w = max(400, wr - wx)
+                wa_h = max(400, wb - wy)
+
+                if config.WINDOW_AUTO_RESIZE:
+                    # Expand SAVIHost up to work area so scrollbars clear and CheckMaxSize wraps plugin cleanly
+                    self._set_window_bounds(hwnd, wx, wy, wa_w, wa_h)
+
+                    wl, wt, wr_cur, wb_cur = win32gui.GetWindowRect(hwnd)
+                    cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
+                    cur_client = (cr - cl, cb - ct)
+                    chrome_size = (max(0, (wr_cur - wl) - cur_client[0]), max(0, (wb_cur - wt) - cur_client[1]))
+
+                    img, handle = self._wait_for_resize_handle(
+                        hwnd,
+                        handle_timeout,
+                        expand_rect=(wx, wy, wa_w, wa_h),
+                        gen=_gen,
+                    )
+                    if self._is_align_cancelled(_gen):
+                        return False
+
+                    if handle is None:
+                        resize_failed = True
+                        restore_w, restore_h = self._resolve_missing_handle_size(
+                            hwnd, img, orig_size, cur_client, chrome_size
+                        )
+                        self._set_window_bounds(hwnd, wx, wy, restore_w, restore_h)
+                    else:
+                        target_size = compute_resize_target(
+                            wa,
+                            chrome_size,
+                            max_portrait=config.WINDOW_MAX_PORTRAIT,
+                            target_client_size=config.WINDOW_TARGET_CLIENT_SIZE,
+                            min_width_target=config.WINDOW_MIN_WIDTH_TARGET,
+                        )
+                        status, has_img_after, final_size = self._perform_resize_drag(
+                            hwnd, handle, target_size, wa, orig_size, _gen
+                        )
+                        if status == "cancelled":
+                            return False
+                        resize_skipped = status == "skipped"
+                        resize_failed = status == "failed"
+
+                        if status == "ok" and has_img_after:
+                            self._trim_window_margin(hwnd, final_size, chrome_size, (wx, wy))
+                        elif resize_failed:
+                            self._set_window_bounds(hwnd, wx, wy, orig_size[0], orig_size[1])
+
+                wl, wt, wr_cur, wb_cur = win32gui.GetWindowRect(hwnd)
+                rel_tx, rel_ty = config.WINDOW_TARGET_POS
+                x, y = compute_positioned_rect((max(1, wr_cur - wl), max(1, wb_cur - wt)), (wx + rel_tx, wy + rel_ty), wa)
                 win32gui.SetWindowPos(
                     hwnd,
                     win32con.HWND_TOP,
-                    wx,
-                    wy,
-                    wa_w,
-                    wa_h,
-                    win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+                    x,
+                    y,
+                    0,
+                    0,
+                    win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
                 )
-                time.sleep(0.25)
-
-                wl, wt, wr_cur, wb_cur = win32gui.GetWindowRect(hwnd)
                 cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
-                chrome_w = max(0, (wr_cur - wl) - (cr - cl))
-                chrome_h = max(0, (wb_cur - wt) - (cb - ct))
-
-                img = self._capture_client_image(hwnd)
-                handle = find_resize_handle(img) if img is not None else None
-                if handle is not None:
-                    hx, hy, plug_w, plug_h = handle
-                    target_w, target_h = compute_resize_target(
-                        wa,
-                        (chrome_w, chrome_h),
-                        max_portrait=config.WINDOW_MAX_PORTRAIT,
-                        target_client_size=config.WINDOW_TARGET_CLIENT_SIZE,
-                        min_width_target=config.WINDOW_MIN_WIDTH_TARGET,
+                client_size = (cr - cl, cb - ct)
+                if resize_skipped or resize_failed:
+                    print(
+                        f"[Window] align incomplete at ({x}, {y}), client={client_size[0]}x{client_size[1]} "
+                        f"(skipped={resize_skipped}, failed={resize_failed})"
                     )
+                    return False
 
-                    if abs(plug_w - target_w) > 16 or abs(plug_h - target_h) > 16:
-                        if not self._activate_stadium():
-                            resize_skipped = True
-                            print("[Window] skipped resize drag because SAVIHost could not be brought to foreground")
-                        else:
-                            time.sleep(0.08)
-                            c_sx, c_sy = win32gui.ClientToScreen(hwnd, (0, 0))
-                            start_pt = (c_sx + hx, c_sy + hy)
-                            offset_x = plug_w - hx
-                            offset_y = plug_h - hy
-                            end_pt = (c_sx + target_w - offset_x, c_sy + target_h - offset_y)
-                            self._drag_screen_points(start_pt, end_pt)
-                            time.sleep(0.25)
-
-                            # Trim excess SAVIHost window margin if plugin stopped at its own min width
-                            img_after = self._capture_client_image(hwnd)
-                            if img_after is not None:
-                                final_w, final_h = detect_plugin_bounds(img_after)
-                                cl2, ct2, cr2, cb2 = win32gui.GetClientRect(hwnd)
-                                cur_cw, cur_ch = cr2 - cl2, cb2 - ct2
-                                if final_w >= 200 and final_h >= 200 and (
-                                    cur_cw - final_w > 4 or cur_ch - final_h > 4
-                                ):
-                                    win32gui.SetWindowPos(
-                                        hwnd,
-                                        win32con.HWND_TOP,
-                                        wx,
-                                        wy,
-                                        final_w + chrome_w,
-                                        final_h + chrome_h,
-                                        win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
-                                    )
-                                    time.sleep(0.15)
-
-            wl, wt, wr_cur, wb_cur = win32gui.GetWindowRect(hwnd)
-            cur_w = max(1, wr_cur - wl)
-            cur_h = max(1, wb_cur - wt)
-            rel_tx, rel_ty = config.WINDOW_TARGET_POS
-            x, y = compute_positioned_rect((cur_w, cur_h), (wx + rel_tx, wy + rel_ty), wa)
-            win32gui.SetWindowPos(
-                hwnd,
-                win32con.HWND_TOP,
-                x,
-                y,
-                0,
-                0,
-                win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
-            )
-            cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
-            client_size = (cr - cl, cb - ct)
-            print(f"[Window] aligned SAVIHost at ({x}, {y}), client={client_size[0]}x{client_size[1]}")
-            self.detect_and_cache_tuner_pos(hwnd)
-            if not resize_skipped and client_size[0] > 0 and client_size[1] > 0:
-                with self._state_lock:
-                    self._is_aligned = True
-                    self._aligned_hwnd = hwnd
-                    self._aligned_client_size = client_size
-            return True
-        except Exception as exc:
-            self._reset_aligned_state()
-            print(f"[Window] align error: {exc}")
-            return False
+                print(f"[Window] aligned SAVIHost at ({x}, {y}), client={client_size[0]}x{client_size[1]}")
+                self.detect_and_cache_tuner_pos(hwnd)
+                if client_size[0] > 0 and client_size[1] > 0:
+                    with self._state_lock:
+                        self._is_aligned = True
+                        self._aligned_hwnd = hwnd
+                        self._aligned_client_size = client_size
+                return True
+            except Exception as exc:
+                self._reset_aligned_state()
+                print(f"[Window] align error: {exc}")
+                return False
 
     def start_and_align_stadium(self, timeout: float = config.STADIUM_WAIT_TIMEOUT) -> bool:
-        """Launch Helix Stadium Native if needed, wait for its window, and align it."""
+        """Launch Helix Stadium Native if needed, wait for its window, and align it with retries."""
+        with self._state_lock:
+            my_gen = self._align_gen
+        if self._is_align_cancelled(my_gen):
+            return False
+
         hwnd = self.find_stadium_hwnd()
         if not hwnd:
-            if not launch_stadium_process():
+            if not self.is_stadium_running():
+                if not launch_stadium_process():
+                    return False
+            else:
+                print("[SAVIHost] process already running; waiting for window...")
+            hwnd = self._wait_for_stadium_window(timeout, gen=my_gen)
+            if self._is_align_cancelled(my_gen):
                 return False
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                hwnd = self.find_stadium_hwnd()
-                if hwnd:
-                    time.sleep(0.5)
-                    break
-                time.sleep(0.25)
 
         if not hwnd:
-            print("[SAVIHost] window did not appear within timeout")
+            print(f"[SAVIHost] window did not appear within {timeout:.0f}s timeout")
             return False
-        return self.align_stadium_window(hwnd)
+
+        max_attempts = max(1, int(config.ALIGN_MAX_ATTEMPTS))
+        for attempt in range(1, max_attempts + 1):
+            if self._is_align_cancelled(my_gen):
+                return False
+            hwnd = self.find_stadium_hwnd()
+            if not hwnd:
+                print("[SAVIHost] window disappeared before alignment completed")
+                self._notify_tuner_state_change()
+                return False
+            if self.align_stadium_window(hwnd, wait_for_handle=config.RESIZE_HANDLE_WAIT_TIMEOUT, _gen=my_gen):
+                if attempt > 1:
+                    print(f"[Window] alignment succeeded on attempt {attempt}/{max_attempts}")
+                self._notify_tuner_state_change()
+                return True
+            if attempt < max_attempts:
+                print(
+                    f"[Window] alignment attempt {attempt}/{max_attempts} failed; "
+                    f"retrying in {config.ALIGN_RETRY_INTERVAL:.1f}s..."
+                )
+                if not self._sleep_interruptible(config.ALIGN_RETRY_INTERVAL, gen=my_gen):
+                    return False
+
+        self._notify_tuner_state_change()
+        return False
 
     def get_remote_target_kind(self) -> str:
         """Return simplified active target kind ('main', 'menu', 'dialog', 'aux', or '')."""
@@ -547,6 +867,8 @@ class WindowManager:
 
     def stop_stadium(self, timeout: float = 5.0) -> bool:
         """Terminate running Helix Stadium Native (SAVIHost) processes."""
+        with self._state_lock:
+            self._align_gen += 1
         stop_stadium_processes(timeout=timeout)
         was_open = self._clear_tuner_state(clear_rel_pos=True)
         self._reset_aligned_state()
