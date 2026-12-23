@@ -14,6 +14,7 @@ export function createTunerOverlay({
   let tunerOpen = false;
   let tunerSrcW = 640;
   let tunerSrcH = 400;
+  let tunerSizeLocked = false;
   let tunerBitmap = null;
   let tunerDecoding = false;
   let tunerPointerId = null;
@@ -84,6 +85,7 @@ export function createTunerOverlay({
     if (w > 0 && h > 0) {
       tunerSrcW = w;
       tunerSrcH = h;
+      tunerSizeLocked = true;
       if (tunerStage) {
         tunerStage.style.aspectRatio = `${w} / ${h}`;
       }
@@ -114,6 +116,7 @@ export function createTunerOverlay({
         tunerDragging = false;
       }
       tunerPointerId = null;
+      tunerSizeLocked = false;
       if (tunerBitmap) {
         tunerBitmap.close();
         tunerBitmap = null;
@@ -135,13 +138,12 @@ export function createTunerOverlay({
       }
       if (tunerBitmap) tunerBitmap.close();
       tunerBitmap = bmp;
-      if (tunerStage && bmp.width > 0 && bmp.height > 0) {
-        if (bmp.width !== tunerSrcW || bmp.height !== tunerSrcH) {
+      if (tunerStage && bmp.width > 0 && bmp.height > 0 && !tunerSizeLocked) {
+        if (Math.abs(bmp.width - tunerSrcW) > 2 || Math.abs(bmp.height - tunerSrcH) > 2) {
           tunerSrcW = bmp.width;
           tunerSrcH = bmp.height;
           tunerStage.style.aspectRatio = `${bmp.width} / ${bmp.height}`;
           resize();
-          return;
         }
       }
       if (tunerPlaceholder) tunerPlaceholder.classList.add("hidden");

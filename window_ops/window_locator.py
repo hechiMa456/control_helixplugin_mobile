@@ -5,8 +5,9 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+import threading
 import time
-from typing import Optional, Set, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import psutil
 import win32con
@@ -14,6 +15,16 @@ import win32gui
 import win32process
 
 import config
+
+
+_pid_cache_lock = threading.Lock()
+_pid_cache: Dict[Tuple[str, ...], Tuple[float, Set[int]]] = {}
+
+
+def clear_pid_cache() -> None:
+    """Clear cached process IDs (e.g., after stopping or restarting SAVIHost)."""
+    with _pid_cache_lock:
+        _pid_cache.clear()
 
 
 def is_process_running(exe_name: str) -> bool:
@@ -29,9 +40,17 @@ def is_process_running(exe_name: str) -> bool:
     return False
 
 
-def get_pids_by_names(exe_names: Tuple[str, ...]) -> Set[int]:
-    """Return PIDs matching any executable name in exe_names (case-insensitive)."""
-    targets = {n.lower() for n in exe_names}
+def get_pids_by_names(exe_names: Tuple[str, ...], *, cache_ttl: float = 1.5) -> Set[int]:
+    """Return PIDs matching any executable name in exe_names (case-insensitive, short TTL cache)."""
+    cache_key = tuple(sorted(n.lower() for n in exe_names))
+    if cache_ttl > 0:
+        now = time.monotonic()
+        with _pid_cache_lock:
+            cached = _pid_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < cache_ttl:
+                return set(cached[1])
+
+    targets = set(cache_key)
     pids: Set[int] = set()
     for proc in psutil.process_iter(["pid", "name"]):
         try:
@@ -40,6 +59,10 @@ def get_pids_by_names(exe_names: Tuple[str, ...]) -> Set[int]:
                 pids.add(proc.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
+
+    if cache_ttl > 0:
+        with _pid_cache_lock:
+            _pid_cache[cache_key] = (time.monotonic(), set(pids))
     return pids
 
 
@@ -127,12 +150,14 @@ def stop_stadium_processes(timeout: float = 5.0) -> None:
             pass
     if alive:
         psutil.wait_procs(alive, timeout=2.0)
+    clear_pid_cache()
     print("[SAVIHost] stopped")
 
 
-def find_stadium_hwnd() -> Optional[int]:
+def find_stadium_hwnd(pids: Optional[Set[int]] = None) -> Optional[int]:
     """Locate the main visible window handle of Helix Stadium Native (SAVIHost)."""
-    pids = get_pids_by_names((config.STADIUM_EXE_NAME,))
+    if pids is None:
+        pids = get_pids_by_names((config.STADIUM_EXE_NAME,))
     candidates: list[Tuple[int, int, str]] = []
 
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -222,9 +247,9 @@ def find_target_info(
     4. SAVIHost main window client area
     """
     aux_pids = get_pids_by_names(config.AUX_DIALOG_EXE_NAMES)
-    if stadium_hwnd is None:
-        stadium_hwnd = find_stadium_hwnd()
     stadium_pids = get_pids_by_names((config.STADIUM_EXE_NAME,))
+    if stadium_hwnd is None:
+        stadium_hwnd = find_stadium_hwnd(pids=stadium_pids)
 
     aux_rects: list[Tuple[int, int, int, int]] = []
     aux_hwnds: list[int] = []

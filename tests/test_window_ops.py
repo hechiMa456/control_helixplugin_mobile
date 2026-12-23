@@ -107,7 +107,6 @@ class TestWindowOps(unittest.TestCase):
         wm = WindowManager()
         wm._tuner_open = True
         wm._tuner_rect = (10, 20, 200, 150)
-        wm._tuner_last_detect_at = 1e18
 
         errors = []
         stop = threading.Event()
@@ -118,17 +117,11 @@ class TestWindowOps(unittest.TestCase):
                 with wm._state_lock:
                     wm._tuner_open = True
                     wm._tuner_rect = (10, 20, 200, 150)
-                    wm._tuner_last_detect_at = 1e18
 
         t = threading.Thread(target=toggler, daemon=True)
         t.start()
         try:
-            with (
-                patch.object(wm, "find_stadium_hwnd", return_value=100),
-                patch.object(wm, "_get_main_target_rect", return_value=(0, 0, 900, 900)),
-                patch.object(wm._capturer, "capture_mss", return_value=b"\xff\xd8OK"),
-                patch.object(wm, "_capture_mss_pil", return_value=None),
-            ):
+            with patch.object(wm._capturer, "capture_mss", return_value=b"\xff\xd8OK"):
                 for _ in range(100):
                     try:
                         wm.capture_tuner_jpeg()
@@ -139,6 +132,67 @@ class TestWindowOps(unittest.TestCase):
             t.join(timeout=1.0)
 
         self.assertEqual(errors, [])
+
+    def test_capture_tuner_jpeg_uses_locked_rect_without_redetect(self) -> None:
+        wm = WindowManager()
+        wm._tuner_open = True
+        wm._tuner_rect = (350, 60, 634, 395)
+
+        with (
+            patch("window_manager.detect_tuner_popover") as mock_detect,
+            patch.object(wm, "find_stadium_hwnd") as mock_find,
+            patch.object(wm, "_capture_mss_pil") as mock_full_cap,
+            patch.object(wm._capturer, "capture_mss", return_value=b"\xff\xd8TUNER") as mock_crop_cap,
+        ):
+            data = wm.capture_tuner_jpeg(quality=65)
+
+        self.assertEqual(data, b"\xff\xd8TUNER")
+        mock_crop_cap.assert_called_once_with((350, 60, 634, 395), 65)
+        mock_detect.assert_not_called()
+        mock_find.assert_not_called()
+        mock_full_cap.assert_not_called()
+
+        wm._tuner_open = False
+        with patch.object(wm._capturer, "capture_mss") as mock_crop_cap2:
+            self.assertIsNone(wm.capture_tuner_jpeg())
+            mock_crop_cap2.assert_not_called()
+
+    def test_get_pids_by_names_caches_and_clears(self) -> None:
+        from unittest.mock import MagicMock
+
+        from window_ops import window_locator
+
+        fake_proc = MagicMock()
+        fake_proc.info = {"pid": 1234, "name": "Helix Stadium Native (x64).exe"}
+        window_locator.clear_pid_cache()
+        try:
+            with patch("window_ops.window_locator.psutil.process_iter", return_value=[fake_proc]) as mock_iter:
+                self.assertEqual(window_locator.get_pids_by_names(("Helix Stadium Native (x64).exe",), cache_ttl=10.0), {1234})
+                self.assertEqual(window_locator.get_pids_by_names(("Helix Stadium Native (x64).exe",), cache_ttl=10.0), {1234})
+                self.assertEqual(mock_iter.call_count, 1)
+
+                window_locator.clear_pid_cache()
+                self.assertEqual(window_locator.get_pids_by_names(("Helix Stadium Native (x64).exe",), cache_ttl=10.0), {1234})
+                self.assertEqual(mock_iter.call_count, 2)
+        finally:
+            window_locator.clear_pid_cache()
+
+    def test_find_target_info_passes_resolved_stadium_pids(self) -> None:
+        from window_ops import window_locator
+
+        with (
+            patch(
+                "window_ops.window_locator.get_pids_by_names",
+                side_effect=lambda names: {200} if "zmuac2audiocp.exe" in names else {100},
+            ),
+            patch("window_ops.window_locator.find_stadium_hwnd", return_value=10) as mock_find_hwnd,
+            patch("window_ops.window_locator.win32gui.EnumWindows"),
+            patch("window_ops.window_locator.get_main_target_rect", return_value=(0, 0, 1080, 1580)),
+        ):
+            info = window_locator.find_target_info()
+
+        self.assertEqual(info, ("main", 10, (0, 0, 1080, 1580)))
+        mock_find_hwnd.assert_called_once_with(pids={100})
 
     def test_stop_stadium_notifies_when_tuner_was_open(self) -> None:
         wm = WindowManager()

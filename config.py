@@ -24,9 +24,9 @@ AUX_DIALOG_EXE_NAMES = ("zmuac2audiocp.exe",)
 # Target window alignment & auto-resize via plugin bottom-right handle drag
 WINDOW_TARGET_POS = (0, 0)
 WINDOW_AUTO_RESIZE = True
-WINDOW_MAX_PORTRAIT = True  # Maximize height to monitor work area & drag width to plugin minimum
+WINDOW_MAX_PORTRAIT = False  # Use WINDOW_TARGET_CLIENT_SIZE for balanced mobile aspect ratio
 WINDOW_MIN_WIDTH_TARGET = 980  # Just below Helix Stadium Native's 985px min width (avoids unnecessary drag when already aligned)
-WINDOW_TARGET_CLIENT_SIZE = (980, 1080)  # Used only when WINDOW_MAX_PORTRAIT is False
+WINDOW_TARGET_CLIENT_SIZE = (1080, 1580)  # Used when WINDOW_MAX_PORTRAIT is False (clamped to monitor work area)
 CAPTURE_CLIENT_AREA_ONLY = True
 CAPTURE_USE_PRINT_WINDOW = False
 

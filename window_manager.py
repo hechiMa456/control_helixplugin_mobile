@@ -115,6 +115,7 @@ class WindowManager:
         self._last_abs_pos: Tuple[int, int] = (0, 0)
         self._drag_target_rect: Optional[Tuple[int, int, int, int]] = None
         self._last_target_label: str = ""
+        self._last_target_rect: Optional[Tuple[int, int, int, int]] = None
 
         self._tuner_rel_pos: Optional[Tuple[float, float]] = None
         self._is_aligned: bool = False
@@ -123,9 +124,6 @@ class WindowManager:
 
         self._tuner_open: bool = False
         self._tuner_rect: Optional[Tuple[int, int, int, int]] = None
-        self._tuner_miss_count: int = 0
-        self._tuner_grace_until: float = 0.0
-        self._tuner_last_detect_at: float = 0.0
         self._on_tuner_state_change: Optional[Callable[[], None]] = None
 
         self._audio_ok_cache: Optional[bool] = None
@@ -150,8 +148,6 @@ class WindowManager:
             was_open = self._tuner_open
             self._tuner_open = False
             self._tuner_rect = None
-            self._tuner_miss_count = 0
-            self._tuner_grace_until = 0.0
             if clear_rel_pos:
                 self._tuner_rel_pos = None
             return was_open
@@ -239,6 +235,7 @@ class WindowManager:
 
     def _log_target_change(self, label: str, rect: Tuple[int, int, int, int]) -> None:
         with self._state_lock:
+            self._last_target_rect = rect
             prev = self._last_target_label
             if label == prev:
                 return
@@ -247,6 +244,14 @@ class WindowManager:
             print(f"[Window] target switched: {prev} -> {label} ({rect[2]}x{rect[3]})")
         else:
             print(f"[Window] target active: {label} ({rect[2]}x{rect[3]})")
+
+    def get_cached_target_size(self) -> Optional[dict]:
+        """Return last resolved target capture rect size without triggering EnumWindows/psutil."""
+        with self._state_lock:
+            rect = self._last_target_rect
+        if not rect:
+            return None
+        return {"width": rect[2], "height": rect[3]}
 
     def start_loopmidi(self) -> bool:
         return start_loopmidi()
@@ -773,20 +778,16 @@ class WindowManager:
         with self._state_lock:
             rel_pos = self._tuner_rel_pos
         found = detect_tuner_popover(img, icon_rel_pos=rel_pos)
-        now = time.monotonic()
 
         with self._state_lock:
-            self._tuner_last_detect_at = now
             was_open = self._tuner_open
             if found is not None:
                 fl, ft, fw, fh = found
                 self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
                 self._tuner_open = True
-                self._tuner_miss_count = 0
             else:
                 self._tuner_open = False
                 self._tuner_rect = None
-                self._tuner_miss_count = 0
             is_open = self._tuner_open
 
         if was_open != is_open:
@@ -795,60 +796,13 @@ class WindowManager:
         return is_open
 
     def capture_tuner_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
-        """Capture only the cropped tuner popover region; auto-closes if popover disappears."""
-        hwnd = self.find_stadium_hwnd()
-        main_rect = self._get_main_target_rect(hwnd)
-        if not hwnd or not main_rect:
-            if self._clear_tuner_state():
-                self._notify_tuner_state_change()
-            return None
-
-        now = time.monotonic()
+        """Capture the locked tuner popover region without periodic re-detection."""
         with self._state_lock:
+            is_open = self._tuner_open
             cached_rect = self._tuner_rect
-            last_detect_at = self._tuner_last_detect_at
-            rel_pos = self._tuner_rel_pos
-        need_detect = cached_rect is None or (now - last_detect_at) >= 0.45
-
-        if not need_detect and cached_rect is not None:
-            return self._capturer.capture_mss(cached_rect, quality)
-
-        img = self._capture_mss_pil(main_rect)
-        if img is None:
+        if not is_open or cached_rect is None:
             return None
-
-        found = detect_tuner_popover(img, icon_rel_pos=rel_pos)
-        closed_externally = False
-        fallback_rect: Optional[Tuple[int, int, int, int]] = None
-
-        with self._state_lock:
-            self._tuner_last_detect_at = now
-            if found is not None:
-                fl, ft, fw, fh = found
-                self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
-                self._tuner_miss_count = 0
-            else:
-                if now >= self._tuner_grace_until:
-                    self._tuner_miss_count += 1
-                    if self._tuner_miss_count >= 3 and self._tuner_open:
-                        self._tuner_open = False
-                        self._tuner_rect = None
-                        self._tuner_miss_count = 0
-                        closed_externally = True
-                fallback_rect = self._tuner_rect
-
-        if found is not None:
-            fl, ft, fw, fh = found
-            return encode_jpeg(img.crop((fl, ft, fl + fw, ft + fh)), quality)
-
-        if closed_externally:
-            print("[Tuner] popover closed externally")
-            self._notify_tuner_state_change()
-            return None
-
-        if fallback_rect is not None:
-            return self._capturer.capture_mss(fallback_rect, quality)
-        return None
+        return self._capturer.capture_mss(cached_rect, quality)
 
     def capture_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
         """Capture the active target region (main window, popup menu, or aux dialog)."""
@@ -1130,21 +1084,16 @@ class WindowManager:
             if (detected is not None) == desired_open:
                 break
 
-        now = time.monotonic()
         with self._state_lock:
-            self._tuner_last_detect_at = now
-            self._tuner_miss_count = 0
             if detected is not None:
                 fl, ft, fw, fh = detected
                 self._tuner_rect = (main_rect[0] + fl, main_rect[1] + ft, fw, fh)
                 self._tuner_open = True
-                self._tuner_grace_until = now + 0.5
                 is_open = True
                 size_info = f" ({fw}x{fh})"
             else:
                 self._tuner_rect = None
                 self._tuner_open = False
-                self._tuner_grace_until = 0.0
                 is_open = False
                 size_info = ""
 

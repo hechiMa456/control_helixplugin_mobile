@@ -659,6 +659,7 @@ class TestWindowManager(unittest.TestCase):
             adraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
 
         with (
+            patch("window_manager.config.WINDOW_MAX_PORTRAIT", True),
             patch("window_manager.win32gui.IsIconic", return_value=False),
             patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
             patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1001, 1912), (0, 0, 1001, 1912), (0, 0, 1001, 1912)]),
@@ -676,6 +677,35 @@ class TestWindowManager(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertEqual(wm._aligned_client_size, (985, 1873))
+        mock_drag.assert_not_called()
+
+    def test_align_skips_drag_when_already_at_target_client_size(self) -> None:
+        wm = WindowManager()
+        already = Image.new("RGB", (1080, 1580), (24, 24, 24))
+        adraw = ImageDraw.Draw(already)
+        for dx, dy in [(1064, 1572), (1069, 1572), (1074, 1572), (1069, 1567), (1074, 1567), (1074, 1562)]:
+            adraw.rectangle([dx, dy, dx + 2, dy + 2], fill=(170, 170, 170))
+
+        with (
+            patch("window_manager.config.WINDOW_MAX_PORTRAIT", False),
+            patch("window_manager.config.WINDOW_TARGET_CLIENT_SIZE", (1080, 1580)),
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch("window_manager.ctypes.windll.user32.IsZoomed", return_value=0),
+            patch("window_manager.win32gui.GetWindowRect", side_effect=[(0, 0, 1096, 1619), (0, 0, 1096, 1619), (0, 0, 1096, 1619)]),
+            patch("window_manager.win32gui.GetClientRect", side_effect=[(0, 0, 1080, 1580), (0, 0, 1080, 1580), (0, 0, 1080, 1580)]),
+            patch("window_manager.win32gui.SetWindowPos"),
+            patch("window_manager.get_work_area", return_value=(0, 0, 1440, 1920)),
+            patch("window_manager.get_plugin_child_size", return_value=(1080, 1580)),
+            patch.object(wm, "_capture_client_image", return_value=already),
+            patch.object(wm, "_drag_screen_points") as mock_drag,
+            patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.018)),
+            patch.object(wm, "_sleep_interruptible", return_value=True),
+            patch("window_manager.time.sleep"),
+        ):
+            ok = wm.align_stadium_window(100, wait_for_handle=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(wm._aligned_client_size, (1080, 1580))
         mock_drag.assert_not_called()
 
 

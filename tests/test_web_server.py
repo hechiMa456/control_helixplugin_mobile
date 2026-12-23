@@ -27,11 +27,20 @@ class FakeWindowManager:
         self.restarted = False
         self.text_inputs = []
         self.key_inputs = []
+        self.audio_calls = []
+        self.cached_size_calls = 0
+        self.window_size_calls = 0
 
     def get_window_size(self):
+        self.window_size_calls += 1
         return {"width": 875, "height": 975}
 
-    def get_audio_status(self):
+    def get_cached_target_size(self):
+        self.cached_size_calls += 1
+        return {"width": 875, "height": 975}
+
+    def get_audio_status(self, force_refresh=False, cache_ttl=5.0):
+        self.audio_calls.append((force_refresh, cache_ttl))
         return True
 
     def is_stadium_running(self):
@@ -284,6 +293,29 @@ class TestWebServer(AioHTTPTestCase):
 
         self.assertEqual(self.fake_wm.text_inputs, ["Preset_01"])
         self.assertEqual(self.fake_wm.key_inputs, ["backspace", "enter"])
+
+    async def test_output_level_and_toggle_tuner_use_cached_audio_and_window(self) -> None:
+        async with self.client.ws_connect("/ws") as ws1:
+            await ws1.receive_json()  # initial state
+            async with self.client.ws_connect("/ws") as ws2:
+                await ws2.receive_json()  # initial state
+                self.fake_wm.audio_calls.clear()
+                self.fake_wm.cached_size_calls = 0
+                self.fake_wm.window_size_calls = 0
+
+                await ws1.send_json({"type": "output_level", "value": 88})
+                state = await ws2.receive_json()
+                self.assertEqual(state["output_level"], 88)
+                self.assertEqual(self.fake_wm.audio_calls[-1], (False, float("inf")))
+                self.assertEqual(self.fake_wm.window_size_calls, 0)
+                self.assertGreaterEqual(self.fake_wm.cached_size_calls, 1)
+
+                self.fake_wm.audio_calls.clear()
+                await ws1.send_json({"type": "toggle_tuner"})
+                tstate = await ws1.receive_json()
+                self.assertTrue(tstate["tuner_open"])
+                self.assertEqual(self.fake_wm.audio_calls[-1], (False, float("inf")))
+                self.assertEqual(self.fake_wm.window_size_calls, 0)
 
 
 if __name__ == "__main__":

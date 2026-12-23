@@ -72,6 +72,7 @@ class WebServer:
         self._site: Optional[web.TCPSite] = None
         self._restarting = False
         self._last_remote_target = ""
+        self._last_stadium_running = False
 
         self.app = self._build_app()
 
@@ -209,11 +210,24 @@ class WebServer:
         else:
             self._stream_active_event.clear()
 
-    async def _build_state_payload(self) -> dict:
+    async def _build_state_payload(
+        self,
+        *,
+        refresh_audio: bool = True,
+        use_cached_window: bool = False,
+    ) -> dict:
         loop = asyncio.get_running_loop()
-        audio_ok = await loop.run_in_executor(None, self.window_manager.get_audio_status)
-        stadium_running = await loop.run_in_executor(None, self.window_manager.is_stadium_running)
-        window_size = self.window_manager.get_window_size()
+        if refresh_audio:
+            audio_ok = await loop.run_in_executor(None, self.window_manager.get_audio_status)
+            stadium_running = await loop.run_in_executor(None, self.window_manager.is_stadium_running)
+            self._last_stadium_running = bool(stadium_running)
+        else:
+            audio_ok = self.window_manager.get_audio_status(cache_ttl=float("inf"))
+            stadium_running = self._last_stadium_running
+        if use_cached_window:
+            window_size = self.window_manager.get_cached_target_size() or self.window_manager.get_window_size()
+        else:
+            window_size = self.window_manager.get_window_size()
         return {
             "type": "state",
             "output_level": self.midi_handler.output_level,
@@ -229,22 +243,50 @@ class WebServer:
             "window": window_size,
         }
 
-    async def broadcast_state(self, exclude: Optional[web.WebSocketResponse] = None) -> None:
+    async def broadcast_state(
+        self,
+        exclude: Optional[web.WebSocketResponse] = None,
+        *,
+        refresh_audio: bool = True,
+        use_cached_window: bool = False,
+    ) -> None:
         self._update_stream_state()
-        await self._broadcast_state(exclude=exclude)
+        await self._broadcast_state(
+            exclude=exclude,
+            refresh_audio=refresh_audio,
+            use_cached_window=use_cached_window,
+        )
 
-    async def _send_state(self, ws: web.WebSocketResponse) -> None:
+    async def _send_state(
+        self,
+        ws: web.WebSocketResponse,
+        *,
+        refresh_audio: bool = True,
+        use_cached_window: bool = False,
+    ) -> None:
         if ws.closed:
             return
-        payload = await self._build_state_payload()
+        payload = await self._build_state_payload(
+            refresh_audio=refresh_audio,
+            use_cached_window=use_cached_window,
+        )
         if not ws.closed:
             try:
                 await ws.send_json(payload)
             except Exception:
                 pass
 
-    async def _broadcast_state(self, exclude: Optional[web.WebSocketResponse] = None) -> None:
-        payload = await self._build_state_payload()
+    async def _broadcast_state(
+        self,
+        exclude: Optional[web.WebSocketResponse] = None,
+        *,
+        refresh_audio: bool = True,
+        use_cached_window: bool = False,
+    ) -> None:
+        payload = await self._build_state_payload(
+            refresh_audio=refresh_audio,
+            use_cached_window=use_cached_window,
+        )
         for client in list(self._clients.keys()):
             if client is exclude or client.closed:
                 continue
@@ -280,7 +322,7 @@ class WebServer:
             val = data.get("value")
             if _is_valid_number(val):
                 self.midi_handler.send_output_level(int(val))
-                await self._broadcast_state(exclude=ws)
+                await self._broadcast_state(exclude=ws, refresh_audio=False, use_cached_window=True)
 
         elif msg_type == "pointer_down":
             coords = _parse_norm_xy(data)
@@ -336,7 +378,7 @@ class WebServer:
 
         elif msg_type == "toggle_tuner":
             await loop.run_in_executor(None, self.window_manager.toggle_tuner)
-            await self.broadcast_state()
+            await self.broadcast_state(refresh_audio=False, use_cached_window=True)
 
         elif msg_type == "align_window":
             await loop.run_in_executor(None, self.window_manager.align_stadium_window)
@@ -415,7 +457,7 @@ class WebServer:
                 target_kind = self.window_manager.get_remote_target_kind() or "main"
                 if target_kind != self._last_remote_target:
                     self._last_remote_target = target_kind
-                    await self._broadcast_state()
+                    await self._broadcast_state(refresh_audio=False, use_cached_window=True)
                 if jpeg_bytes:
                     for ws in remote_targets:
                         if ws in in_flight:
