@@ -15,6 +15,7 @@ import config
 from midi_handler import MidiHandler
 from songs_manager import DEFAULT_SCROLL_SPEED, SongsManager, sanitize_song_id
 from window_manager import WindowManager
+from window_ops.win32_input import SUPPORTED_KEYS
 
 STATIC_FILES: Tuple[Tuple[str, str], ...] = (
     ("manifest.json", "application/manifest+json"),
@@ -239,6 +240,7 @@ class WebServer:
             "restarting": self._restarting,
             "tuner_open": bool(self.window_manager.is_tuner_open()),
             "tuner_size": self.window_manager.get_tuner_rect_size(),
+            "remote_mode": self.window_manager.get_remote_mode(),
             "remote_target": self.window_manager.get_remote_target_kind() or "main",
             "window": window_size,
         }
@@ -310,13 +312,22 @@ class WebServer:
             tab = "remote" if data.get("tab") == "remote" else "live"
             self._clients[ws] = tab
             if tab == "remote":
-                await loop.run_in_executor(None, self.window_manager.activate_stadium)
+                if self.window_manager.get_remote_mode() == "app":
+                    await loop.run_in_executor(None, self.window_manager.activate_stadium)
             elif prev_tab == "remote":
                 await loop.run_in_executor(None, self.window_manager.refresh_tuner_state)
             if tab != "remote":
                 self._release_client_drag(ws)
             self._update_stream_state()
             await self._send_state(ws)
+
+        elif msg_type == "set_remote_mode":
+            mode = "desktop" if data.get("mode") == "desktop" else "app"
+            self._release_client_drag(ws)
+            self.window_manager.set_remote_mode(mode)
+            if mode == "app" and self._clients.get(ws) == "remote":
+                await loop.run_in_executor(None, self.window_manager.activate_stadium)
+            await self.broadcast_state(refresh_audio=False, use_cached_window=False)
 
         elif msg_type == "output_level":
             val = data.get("value")
@@ -362,6 +373,12 @@ class WebServer:
                 self._dragging_clients.discard(ws)
                 self.window_manager.shift_click_normalized(*coords)
 
+        elif msg_type == "double_click":
+            coords = _parse_norm_xy(data)
+            if coords is not None:
+                self._dragging_clients.discard(ws)
+                self.window_manager.double_click_normalized(*coords)
+
         elif msg_type == "text_input":
             text = data.get("text")
             if isinstance(text, str) and text:
@@ -369,8 +386,8 @@ class WebServer:
 
         elif msg_type == "key_input":
             key = data.get("key")
-            if isinstance(key, str) and key in ("backspace", "enter"):
-                self.window_manager.send_key(key)
+            if isinstance(key, str) and key.lower() in SUPPORTED_KEYS:
+                self.window_manager.send_key(key.lower())
 
         elif msg_type == "open_effect_browser":
             self._dragging_clients.discard(ws)
@@ -381,7 +398,8 @@ class WebServer:
             await self.broadcast_state(refresh_audio=False, use_cached_window=True)
 
         elif msg_type == "align_window":
-            await loop.run_in_executor(None, self.window_manager.align_stadium_window)
+            if self.window_manager.get_remote_mode() == "app":
+                await loop.run_in_executor(None, self.window_manager.align_stadium_window)
             await self._send_state(ws)
 
         elif msg_type == "restart_stadium":

@@ -19,13 +19,45 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
+VK_TAB = 0x09
 VK_RETURN = 0x0D
 VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12  # Alt
+VK_ESCAPE = 0x1B
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+VK_DELETE = 0x2E
+VK_A = 0x41
+VK_C = 0x43
+VK_V = 0x56
+VK_Z = 0x5A
+VK_LWIN = 0x5B
 
 NAMED_VIRTUAL_KEYS = {
     "backspace": VK_BACK,
     "enter": VK_RETURN,
+    "tab": VK_TAB,
+    "esc": VK_ESCAPE,
+    "win": VK_LWIN,
+    "delete": VK_DELETE,
+    "left": VK_LEFT,
+    "up": VK_UP,
+    "right": VK_RIGHT,
+    "down": VK_DOWN,
 }
+
+KEY_COMBOS = {
+    "alt+tab": (VK_MENU, VK_TAB),
+    "ctrl+c": (VK_CONTROL, VK_C),
+    "ctrl+v": (VK_CONTROL, VK_V),
+    "ctrl+a": (VK_CONTROL, VK_A),
+    "ctrl+z": (VK_CONTROL, VK_Z),
+}
+
+SUPPORTED_KEYS = frozenset(NAMED_VIRTUAL_KEYS.keys()) | frozenset(KEY_COMBOS.keys())
 
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
@@ -286,8 +318,19 @@ def send_unicode_text(text: str) -> int:
 
 
 def send_named_key(key: str) -> bool:
-    """Send a supported named virtual key (backspace / enter) as down+up."""
-    vk = NAMED_VIRTUAL_KEYS.get(str(key).lower())
+    """Send a supported named virtual key or combo (e.g. 'win', 'alt+tab', 'ctrl+c')."""
+    k = str(key).lower()
+    combo = KEY_COMBOS.get(k)
+    if combo is not None:
+        mod_vk, main_vk = combo
+        send_key_input(mod_vk, key_up=False)
+        try:
+            send_key_input(main_vk, key_up=False)
+            send_key_input(main_vk, key_up=True)
+        finally:
+            send_key_input(mod_vk, key_up=True)
+        return True
+    vk = NAMED_VIRTUAL_KEYS.get(k)
     if vk is None:
         return False
     send_key_input(vk, key_up=False)

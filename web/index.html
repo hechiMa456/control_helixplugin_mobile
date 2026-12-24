@@ -96,6 +96,8 @@
     <section id="tab-remote" class="tab-panel">
       <div class="remote-toolbar">
         <div class="tool-group left">
+          <button id="btn-remote-mode" class="mini-btn mode-toggle" type="button" aria-pressed="false" title="表示切替: アプリ ⇔ 全体">アプリ</button>
+          <button id="btn-double-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップでダブルクリックを1回送信">Wクリック</button>
           <button id="btn-right-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップで右クリックを1回送信">右クリック</button>
           <button id="btn-shift-click" class="mini-btn" type="button" aria-pressed="false" title="次のタップでShift+左クリックを1回送信">Shift</button>
           <button id="btn-remote-keyboard" class="mini-btn keyboard-btn" type="button" aria-pressed="false" aria-label="キーボード入力" title="PCへ文字入力（英数字・記号／Backspace／Enter）">
@@ -112,12 +114,31 @@
               <line x1="7" y1="16" x2="17" y2="16" />
             </svg>
           </button>
+          <button id="btn-special-keys" class="mini-btn" type="button" aria-pressed="false" title="Windows特殊キーパネルを開閉">キー</button>
         </div>
         <div class="tool-group right">
           <button id="btn-open-effect-browser" class="mini-btn" type="button" title="エフェクト一覧を開く">一覧を開く</button>
           <button id="btn-align-window" class="mini-btn" type="button" title="PCウィンドウ再整列">整列</button>
           <button id="btn-restart-stadium" class="mini-btn danger-outline" type="button" title="Helix Stadium Native を再起動">再起動</button>
         </div>
+      </div>
+
+      <div id="remote-keys-bar" class="remote-keys-bar hidden" role="toolbar" aria-label="Windows特殊キー">
+        <button class="mini-btn key-chip" type="button" data-key="win">Win</button>
+        <button class="mini-btn key-chip" type="button" data-key="esc">Esc</button>
+        <button class="mini-btn key-chip" type="button" data-key="tab">Tab</button>
+        <button class="mini-btn key-chip" type="button" data-key="alt+tab">Alt+Tab</button>
+        <button class="mini-btn key-chip" type="button" data-key="ctrl+c">Ctrl+C</button>
+        <button class="mini-btn key-chip" type="button" data-key="ctrl+v">Ctrl+V</button>
+        <button class="mini-btn key-chip" type="button" data-key="ctrl+a">Ctrl+A</button>
+        <button class="mini-btn key-chip" type="button" data-key="ctrl+z">Ctrl+Z</button>
+        <button class="mini-btn key-chip" type="button" data-key="delete">Del</button>
+        <button class="mini-btn key-chip" type="button" data-key="backspace">BS</button>
+        <button class="mini-btn key-chip" type="button" data-key="enter">Enter</button>
+        <button class="mini-btn key-chip" type="button" data-key="left">←</button>
+        <button class="mini-btn key-chip" type="button" data-key="up">↑</button>
+        <button class="mini-btn key-chip" type="button" data-key="down">↓</button>
+        <button class="mini-btn key-chip" type="button" data-key="right">→</button>
       </div>
 
       <input

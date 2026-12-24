@@ -1,13 +1,17 @@
 const MIN_ZOOM = 1.0;
 const MAX_ZOOM = 4.0;
 const POINTER_DOWN_DELAY_MS = 60;
+const DOUBLE_TAP_MAX_MS = 360;
+const DOUBLE_TAP_MAX_DIST_PX = 24;
 
 export function initRemoteTab({
   sendPointer,
   sendRightClick,
   sendShiftClick = () => {},
+  sendDoubleClick = () => {},
   sendText = () => {},
   sendKey = () => {},
+  sendSetRemoteMode = () => {},
   sendOpenEffectBrowser = () => {},
   sendAlignWindow,
   sendRestartStadium,
@@ -17,16 +21,23 @@ export function initRemoteTab({
   const placeholder = document.getElementById("remote-placeholder");
   const ctx = canvas.getContext("2d", { alpha: false });
 
+  const modeBtn = document.getElementById("btn-remote-mode");
+  const doubleClickBtn = document.getElementById("btn-double-click");
   const rightClickBtn = document.getElementById("btn-right-click");
   const shiftClickBtn = document.getElementById("btn-shift-click");
   const keyboardBtn = document.getElementById("btn-remote-keyboard");
   const keyboardInput = document.getElementById("remote-keyboard-input");
+  const specialKeysBtn = document.getElementById("btn-special-keys");
+  const specialKeysBar = document.getElementById("remote-keys-bar");
   const alignBtn = document.getElementById("btn-align-window");
   const restartBtn = document.getElementById("btn-restart-stadium");
   const openBrowserBtn = document.getElementById("btn-open-effect-browser");
 
   let isActive = false;
-  let armedMode = "none"; // "none" | "right" | "shift"
+  let remoteMode = "app"; // "app" | "desktop"
+  let armedMode = "none"; // "none" | "right" | "shift" | "double"
+  let specialKeysOpen = false;
+  let lastQuickTap = null; // { at, clientX, clientY, nx, ny }
   let zoom = 1.0;
   let panX = 0; // CSS px offset from centered image
   let panY = 0;
@@ -112,7 +123,12 @@ export function initRemoteTab({
   }
 
   function setArmedMode(mode) {
-    armedMode = mode === "right" || mode === "shift" ? mode : "none";
+    armedMode = mode === "right" || mode === "shift" || mode === "double" ? mode : "none";
+    if (doubleClickBtn) {
+      const on = armedMode === "double";
+      doubleClickBtn.classList.toggle("armed", on);
+      doubleClickBtn.setAttribute("aria-pressed", String(on));
+    }
     if (rightClickBtn) {
       const on = armedMode === "right";
       rightClickBtn.classList.toggle("armed", on);
@@ -122,6 +138,43 @@ export function initRemoteTab({
       const on = armedMode === "shift";
       shiftClickBtn.classList.toggle("armed", on);
       shiftClickBtn.setAttribute("aria-pressed", String(on));
+    }
+  }
+
+  function setSpecialKeysOpen(open) {
+    specialKeysOpen = Boolean(open);
+    if (specialKeysBar) {
+      specialKeysBar.classList.toggle("hidden", !specialKeysOpen);
+    }
+    if (specialKeysBtn) {
+      specialKeysBtn.classList.toggle("armed", specialKeysOpen);
+      specialKeysBtn.setAttribute("aria-pressed", String(specialKeysOpen));
+    }
+    if (isActive) {
+      requestAnimationFrame(resizeCanvas);
+    }
+  }
+
+  function setRemoteModeUi(mode) {
+    const next = mode === "desktop" ? "desktop" : "app";
+    const changed = next !== remoteMode;
+    remoteMode = next;
+    const isDesktop = remoteMode === "desktop";
+    if (modeBtn) {
+      modeBtn.textContent = isDesktop ? "全体" : "アプリ";
+      modeBtn.classList.toggle("is-desktop", isDesktop);
+      modeBtn.setAttribute("aria-pressed", String(isDesktop));
+    }
+    if (alignBtn) {
+      alignBtn.disabled = isDesktop;
+    }
+    syncOpenBrowserDisabled();
+    if (changed) {
+      zoom = 1.0;
+      panX = 0;
+      panY = 0;
+      lastQuickTap = null;
+      if (isActive) draw();
     }
   }
 
@@ -184,6 +237,22 @@ export function initRemoteTab({
     draw();
   }
 
+  if (modeBtn) {
+    modeBtn.addEventListener("click", () => {
+      const next = remoteMode === "desktop" ? "app" : "desktop";
+      setArmedMode("none");
+      releasePcIfDragging();
+      setRemoteModeUi(next);
+      sendSetRemoteMode(next);
+    });
+  }
+
+  if (doubleClickBtn) {
+    doubleClickBtn.addEventListener("click", () => {
+      setArmedMode(armedMode === "double" ? "none" : "double");
+    });
+  }
+
   if (rightClickBtn) {
     rightClickBtn.addEventListener("click", () => {
       setArmedMode(armedMode === "right" ? "none" : "right");
@@ -193,6 +262,20 @@ export function initRemoteTab({
   if (shiftClickBtn) {
     shiftClickBtn.addEventListener("click", () => {
       setArmedMode(armedMode === "shift" ? "none" : "shift");
+    });
+  }
+
+  if (specialKeysBtn && specialKeysBar) {
+    specialKeysBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    specialKeysBtn.addEventListener("click", () => {
+      setSpecialKeysOpen(!specialKeysOpen);
+    });
+    specialKeysBar.querySelectorAll("[data-key]").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-key");
+        if (key) sendKey(key);
+      });
     });
   }
 
@@ -394,7 +477,7 @@ export function initRemoteTab({
 
   function syncOpenBrowserDisabled() {
     if (!openBrowserBtn) return;
-    openBrowserBtn.disabled = !openBrowserAllowed || openBrowserBusy;
+    openBrowserBtn.disabled = remoteMode === "desktop" || !openBrowserAllowed || openBrowserBusy;
   }
 
   if (openBrowserBtn) {
@@ -511,12 +594,15 @@ export function initRemoteTab({
     if (armedMode !== "none") {
       const mode = armedMode;
       setArmedMode("none");
+      lastQuickTap = null;
       if (!isCancel) {
         const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
         if (mode === "right") {
           sendRightClick(nx, ny);
         } else if (mode === "shift") {
           sendShiftClick(nx, ny);
+        } else if (mode === "double") {
+          sendDoubleClick(nx, ny);
         }
       }
       return;
@@ -526,10 +612,24 @@ export function initRemoteTab({
       const start = pendingDownCoords || clientToNormalized(e.clientX, e.clientY);
       cancelPendingDown();
       if (!isCancel) {
-        // Quick tap completed within 60ms -> send crisp click
+        // Quick tap completed within 60ms -> send crisp click.
+        // If this is a fast 2nd tap near the 1st tap, snap to the 1st tap's exact coords
+        // so Windows reliably registers a native double-click without jitter.
+        const now = performance.now();
         const end = clientToNormalized(e.clientX, e.clientY);
-        sendPointer("pointer_down", start.nx, start.ny);
-        sendPointer("pointer_up", end.nx, end.ny);
+        if (
+          lastQuickTap &&
+          now - lastQuickTap.at <= DOUBLE_TAP_MAX_MS &&
+          Math.hypot(e.clientX - lastQuickTap.clientX, e.clientY - lastQuickTap.clientY) <= DOUBLE_TAP_MAX_DIST_PX
+        ) {
+          sendPointer("pointer_down", lastQuickTap.nx, lastQuickTap.ny);
+          sendPointer("pointer_up", lastQuickTap.nx, lastQuickTap.ny);
+          lastQuickTap = null;
+        } else {
+          sendPointer("pointer_down", start.nx, start.ny);
+          sendPointer("pointer_up", end.nx, end.ny);
+          lastQuickTap = { at: now, clientX: e.clientX, clientY: e.clientY, nx: start.nx, ny: start.ny };
+        }
       }
       return;
     }
@@ -538,6 +638,7 @@ export function initRemoteTab({
       const end = clientToNormalized(e.clientX, e.clientY);
       sendPointer("pointer_up", end.nx, end.ny);
       pcDragging = false;
+      lastQuickTap = null;
     }
   }
 
@@ -610,5 +711,6 @@ export function initRemoteTab({
     onViewportResize,
     setRestarting,
     setTargetKind,
+    setRemoteMode: setRemoteModeUi,
   };
 }

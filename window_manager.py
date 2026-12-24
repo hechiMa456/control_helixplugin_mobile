@@ -116,6 +116,7 @@ class WindowManager:
         self._drag_target_rect: Optional[Tuple[int, int, int, int]] = None
         self._last_target_label: str = ""
         self._last_target_rect: Optional[Tuple[int, int, int, int]] = None
+        self._remote_mode: str = "app"  # "app" | "desktop"
 
         self._tuner_rel_pos: Optional[Tuple[float, float]] = None
         self._is_aligned: bool = False
@@ -738,16 +739,36 @@ class WindowManager:
         self._notify_tuner_state_change()
         return False
 
-    def get_remote_target_kind(self) -> str:
-        """Return simplified active target kind ('main', 'menu', 'dialog', 'aux', or '')."""
+    def get_remote_mode(self) -> str:
         with self._state_lock:
+            return self._remote_mode
+
+    def set_remote_mode(self, mode: str) -> str:
+        normalized = "desktop" if str(mode).lower() == "desktop" else "app"
+        with self._state_lock:
+            changed = normalized != self._remote_mode
+            self._remote_mode = normalized
+        if changed:
+            self.release_if_pressed()
+            print(f"[Window] remote mode switched -> {normalized}")
+        return normalized
+
+    def get_remote_target_kind(self) -> str:
+        """Return simplified active target kind ('desktop', 'main', 'menu', 'dialog', 'aux', or '')."""
+        with self._state_lock:
+            if self._remote_mode == "desktop":
+                return "desktop"
             label = self._last_target_label
         if not label:
             return ""
         return label.split(":", 1)[0]
 
     def get_target_rect(self) -> Optional[Tuple[int, int, int, int]]:
-        """Return (left, top, width, height) of the active target (main, menu, dialog, or aux panel)."""
+        """Return (left, top, width, height) of the active target (desktop, main, menu, dialog, or aux panel)."""
+        if self.get_remote_mode() == "desktop":
+            rect = get_virtual_screen()
+            self._log_target_change("desktop", rect)
+            return rect
         info = self._find_target_info()
         if not info:
             return None
@@ -805,7 +826,12 @@ class WindowManager:
         return self._capturer.capture_mss(cached_rect, quality)
 
     def capture_jpeg(self, quality: int = config.STREAM_JPEG_QUALITY) -> Optional[bytes]:
-        """Capture the active target region (main window, popup menu, or aux dialog)."""
+        """Capture the active target region (full desktop, main window, popup menu, or aux dialog)."""
+        if self.get_remote_mode() == "desktop":
+            rect = get_virtual_screen()
+            self._log_target_change("desktop", rect)
+            return self._capturer.capture_mss(rect, quality, draw_cursor=True)
+
         info = self._find_target_info()
         if not info:
             return None
@@ -865,12 +891,16 @@ class WindowManager:
                     return False
                 self._activate_stadium(target_hwnd=focus_hwnd)
             else:
-                info = self._find_target_info()
-                if not info:
-                    return False
-                label, focus_hwnd, rect = info
-                self._log_target_change(label, rect)
-                self._activate_stadium(target_hwnd=focus_hwnd)
+                if self.get_remote_mode() == "desktop":
+                    rect = get_virtual_screen()
+                    self._log_target_change("desktop", rect)
+                else:
+                    info = self._find_target_info()
+                    if not info:
+                        return False
+                    label, focus_hwnd, rect = info
+                    self._log_target_change(label, rect)
+                    self._activate_stadium(target_hwnd=focus_hwnd)
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
             _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
@@ -970,15 +1000,21 @@ class WindowManager:
                 focus_hwnd = self.find_stadium_hwnd()
                 rect = self._get_main_target_rect(focus_hwnd)
             else:
-                info = self._find_target_info()
-                if not info:
-                    return False
-                label, focus_hwnd, rect = info
-                self._log_target_change(label, rect)
+                if self.get_remote_mode() == "desktop":
+                    focus_hwnd = None
+                    rect = get_virtual_screen()
+                    self._log_target_change("desktop", rect)
+                else:
+                    info = self._find_target_info()
+                    if not info:
+                        return False
+                    label, focus_hwnd, rect = info
+                    self._log_target_change(label, rect)
             if not rect:
                 return False
-            self._activate_stadium(target_hwnd=focus_hwnd)
-            time.sleep(0.05)
+            if focus_hwnd is not None:
+                self._activate_stadium(target_hwnd=focus_hwnd)
+                time.sleep(0.05)
             abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
             if use_shift:
                 _send_key_input(VK_SHIFT, key_up=False)
@@ -1032,6 +1068,43 @@ class WindowManager:
             hold_sec=hold_sec,
             use_shift=True,
         )
+
+    def double_click_normalized(
+        self,
+        nx: float,
+        ny: float,
+        hold_sec: float = 0.025,
+        gap_sec: float = 0.045,
+    ) -> bool:
+        """Perform a crisp double left-click at normalized target coordinates."""
+        with self._input_lock:
+            if self.get_remote_mode() == "desktop":
+                focus_hwnd = None
+                rect = get_virtual_screen()
+                self._log_target_change("desktop", rect)
+            else:
+                info = self._find_target_info()
+                if not info:
+                    return False
+                label, focus_hwnd, rect = info
+                self._log_target_change(label, rect)
+            if not rect:
+                return False
+            if focus_hwnd is not None:
+                self._activate_stadium(target_hwnd=focus_hwnd)
+                time.sleep(0.05)
+            abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
+            for idx in range(2):
+                _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
+                time.sleep(hold_sec)
+                _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
+                if idx == 0:
+                    time.sleep(gap_sec)
+            self._is_dragging = False
+            self._drag_target_rect = None
+            self._last_abs_pos = (abs_x, abs_y)
+            return True
 
     def click_tuner(self) -> bool:
         """Click the tuner button using the detected position (or fallback to config)."""
@@ -1103,6 +1176,8 @@ class WindowManager:
 
     def open_effect_browser(self, hover_offsets: Tuple[int, ...] = (2, 5, 8, 12)) -> bool:
         """Hover SAVIHost's lower-left edge to reveal the white handle bar, then click it."""
+        if self.get_remote_mode() == "desktop":
+            return False
         with self._input_lock:
             info = self._find_target_info()
             if not info:

@@ -614,8 +614,17 @@ html, body {
 }
 
 .remote-toolbar {
-  gap: 4px;
+  gap: 6px;
   padding: 8px 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+.remote-toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .remote-toolbar .mini-btn {
@@ -626,6 +635,32 @@ html, body {
   padding: 0 7px;
   font-size: 12px;
   line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.remote-toolbar .mode-toggle.is-desktop {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.remote-keys-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--subbar-bg);
+  border-bottom: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.remote-keys-bar .key-chip {
+  height: 30px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 

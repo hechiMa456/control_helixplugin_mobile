@@ -20,6 +20,8 @@ class FakeWindowManager:
         self.pointer_events = []
         self.right_clicks = []
         self.shift_clicks = []
+        self.double_clicks = []
+        self.remote_mode = "app"
         self.opened_browser = False
         self.tuner_open = False
         self.aligned = False
@@ -62,12 +64,23 @@ class FakeWindowManager:
         self.shift_clicks.append((x, y))
         return True
 
+    def double_click_normalized(self, x, y):
+        self.double_clicks.append((x, y))
+        return True
+
+    def get_remote_mode(self):
+        return self.remote_mode
+
+    def set_remote_mode(self, mode):
+        self.remote_mode = "desktop" if str(mode).lower() == "desktop" else "app"
+        return self.remote_mode
+
     def open_effect_browser(self):
         self.opened_browser = True
         return True
 
     def get_remote_target_kind(self):
-        return "main"
+        return "desktop" if self.remote_mode == "desktop" else "main"
 
     def is_tuner_open(self):
         return self.tuner_open
@@ -286,13 +299,48 @@ class TestWebServer(AioHTTPTestCase):
             await ws.send_json({"type": "text_input", "text": "Preset_01"})
             await ws.send_json({"type": "key_input", "key": "backspace"})
             await ws.send_json({"type": "key_input", "key": "enter"})
-            await ws.send_json({"type": "key_input", "key": "escape"})  # unsupported -> ignored
+            await ws.send_json({"type": "key_input", "key": "win"})
+            await ws.send_json({"type": "key_input", "key": "alt+tab"})
+            await ws.send_json({"type": "key_input", "key": "ctrl+c"})
+            await ws.send_json({"type": "key_input", "key": "unsupported_key"})  # unsupported -> ignored
             await ws.send_json({"type": "text_input", "text": 123})  # non-string -> ignored
             await ws.send_json({"type": "set_tab", "tab": "live"})
             await ws.receive_json()
 
         self.assertEqual(self.fake_wm.text_inputs, ["Preset_01"])
-        self.assertEqual(self.fake_wm.key_inputs, ["backspace", "enter"])
+        self.assertEqual(self.fake_wm.key_inputs, ["backspace", "enter", "win", "alt+tab", "ctrl+c"])
+
+    async def test_ws_desktop_mode_and_double_click(self) -> None:
+        async with self.client.ws_connect("/ws") as ws:
+            init = await ws.receive_json()
+            self.assertEqual(init["remote_mode"], "app")
+
+            # Switch to desktop mode -> should NOT activate stadium
+            self.fake_wm.activated = False
+            await ws.send_json({"type": "set_remote_mode", "mode": "desktop"})
+            st = await ws.receive_json()
+            self.assertEqual(st["remote_mode"], "desktop")
+            self.assertEqual(st["remote_target"], "desktop")
+            self.assertFalse(self.fake_wm.activated)
+
+            # Entering remote tab while already in desktop mode -> must NOT activate stadium
+            await ws.send_json({"type": "set_tab", "tab": "remote"})
+            await ws.receive_json()
+            self.assertFalse(self.fake_wm.activated)
+
+            # Double-click forwarded cleanly
+            await ws.send_json({"type": "double_click", "x": 0.35, "y": 0.45})
+            # align_window ignored in desktop mode
+            await ws.send_json({"type": "align_window"})
+            await ws.receive_json()
+            self.assertEqual(self.fake_wm.double_clicks, [(0.35, 0.45)])
+            self.assertFalse(self.fake_wm.aligned)
+
+            # Switching back to app mode while on remote tab re-activates stadium
+            await ws.send_json({"type": "set_remote_mode", "mode": "app"})
+            st2 = await ws.receive_json()
+            self.assertEqual(st2["remote_mode"], "app")
+            self.assertTrue(self.fake_wm.activated)
 
     async def test_output_level_and_toggle_tuner_use_cached_audio_and_window(self) -> None:
         async with self.client.ws_connect("/ws") as ws1:
