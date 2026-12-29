@@ -16,6 +16,7 @@ if ROOT_DIR not in sys.path:
 
 import config
 from midi_handler import MidiHandler
+from presets_manager import PresetsManager
 from songs_manager import SongsManager
 from web_server import WebServer
 from window_manager import WindowManager, enable_dpi_awareness
@@ -95,6 +96,11 @@ async def async_main() -> None:
 
     window_manager = WindowManager()
     songs_manager = SongsManager(config.SONGS_DIR)
+    presets_manager = PresetsManager(
+        config.PRESETS_DIR,
+        config.PRESET_STATE_FILE,
+        fx_bank_getter=getattr(window_manager, "get_fx_bank_path", None),
+    )
 
     loop = asyncio.get_running_loop()
     shutting_down = False
@@ -105,6 +111,11 @@ async def async_main() -> None:
         if not window_manager.toggle_tuner():
             if not window_manager.is_stadium_running():
                 print("[Tuner] SAVIHost window not ready for tuner toggle")
+
+    def _trigger_tap_tempo() -> None:
+        if not window_manager.click_tap_tempo():
+            if not window_manager.is_stadium_running():
+                print("[TapTempo] SAVIHost window not ready for tap tempo")
 
     def _schedule_broadcast() -> None:
         if shutting_down or not web_server_ref or loop.is_closed():
@@ -133,12 +144,14 @@ async def async_main() -> None:
 
     midi_handler = MidiHandler(
         on_tuner_trigger=_trigger_tuner,
+        on_tap_tempo_trigger=_trigger_tap_tempo,
         on_status_change=_on_status_change,
     )
     web_server = WebServer(
         window_manager=window_manager,
         midi_handler=midi_handler,
         songs_manager=songs_manager,
+        presets_manager=presets_manager,
     )
     web_server_ref.append(web_server)
 

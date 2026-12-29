@@ -3,4 +3,5 @@ __pycache__/
 ~$*
 *.tmp
 songs/*.txt
+presets/
 logs/

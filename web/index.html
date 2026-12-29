@@ -94,6 +94,66 @@
 
     <!-- Tab 2: Remote Control -->
     <section id="tab-remote" class="tab-panel">
+      <!-- Preset Bar (Active .vstpreset + Quick Save + Dropdown) -->
+      <div class="preset-bar" aria-label="プリセット管理">
+        <button id="btn-open-presets" class="preset-select-btn" type="button" aria-label="プリセット一覧を開いて読み込む">
+          <svg class="preset-note-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18V5l12-2v13" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="18" cy="16" r="3" />
+          </svg>
+          <span class="preset-select-meta">
+            <span id="current-preset-name" class="preset-select-name">Default</span>
+            <span id="current-preset-sub" class="preset-select-sub">タップで一覧読込</span>
+          </span>
+          <span class="chevron" aria-hidden="true">▾</span>
+        </button>
+
+        <div class="save-split-wrap">
+          <div class="save-split-btn">
+            <button id="btn-save-bank" class="save-split-main" type="button" title="現在の音色を Default.vstpreset に上書き保存">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                <polyline points="17 21 17 13 7 13 7 21" />
+                <polyline points="7 3 7 8 15 8" />
+              </svg>
+              <span id="save-bank-label">保存</span>
+            </button>
+            <button
+              id="btn-preset-menu"
+              class="save-split-arrow"
+              type="button"
+              aria-label="保存・読込メニュー"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="preset-dropdown"
+            >▾</button>
+          </div>
+          <div id="preset-dropdown" class="preset-dropdown hidden" role="menu" aria-label="プリセット操作">
+            <button id="btn-menu-save-as" class="preset-dd-item" type="button" role="menuitem">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                <line x1="12" y1="11" x2="12" y2="17" />
+                <line x1="9" y1="14" x2="15" y2="14" />
+              </svg>
+              <span class="preset-dd-text">
+                <span class="preset-dd-title">名前を付けて保存</span>
+                <span class="preset-dd-sub">.vstpreset としてバックアップ</span>
+              </span>
+            </button>
+            <button id="btn-menu-load-preset" class="preset-dd-item" type="button" role="menuitem">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span class="preset-dd-text">
+                <span class="preset-dd-title">プリセット読込</span>
+                <span class="preset-dd-sub">一覧から選んで切替</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="remote-toolbar">
         <div class="tool-group left">
           <button id="btn-remote-mode" class="mini-btn mode-toggle" type="button" aria-pressed="false" title="表示切替: アプリ ⇔ 全体">アプリ</button>
@@ -160,6 +220,54 @@
         <div id="remote-placeholder" class="remote-placeholder">映像待機中...</div>
       </div>
     </section>
+  </div>
+
+  <!-- Preset Toast Notification -->
+  <div id="preset-toast" class="preset-toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Preset Save As Modal -->
+  <div id="preset-save-as-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preset-save-as-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="preset-save-as-title">名前を付けて保存（<span translate="no">.vstpreset</span>）</h2>
+        <button id="btn-close-save-as" class="mini-btn" type="button" aria-label="閉じる">✕</button>
+      </div>
+      <form id="preset-save-as-form" class="modal-body" novalidate>
+        <label class="field-label" for="preset-name-input">プリセット名（日本語・英数字）</label>
+        <input
+          id="preset-name-input"
+          name="presetName"
+          class="editor-input preset-name-input"
+          type="text"
+          maxlength="80"
+          placeholder="例：桜のあと…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div id="preset-save-as-error" class="inline-feedback is-error hidden" role="alert"></div>
+        <div id="preset-overwrite-warning" class="inline-feedback is-warn hidden" role="status"></div>
+        <div class="modal-actions-end">
+          <button id="btn-cancel-save-as" class="mini-btn modal-action-btn" type="button">キャンセル</button>
+          <button id="btn-submit-save-as" class="primary-btn modal-action-btn" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Preset Load Modal -->
+  <div id="preset-load-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preset-load-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="preset-load-title">プリセット読込（<span translate="no">presets/</span>）</h2>
+        <button id="btn-close-preset-load" class="mini-btn" type="button" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="preset-load-error" class="inline-feedback is-error hidden" role="alert"></div>
+        <div id="preset-list-empty" class="preset-empty hidden">保存済みのプリセットはまだありません。</div>
+        <ul id="preset-list" class="preset-list"></ul>
+        <p class="preset-load-note">※ 2 回タップで <span translate="no">Default.vstpreset</span> へ反映し、SAVIHost を自動再起動（約 2〜3 秒）して読み込みます。</p>
+      </div>
+    </div>
   </div>
 
   <!-- Live Tuner Overlay Modal -->

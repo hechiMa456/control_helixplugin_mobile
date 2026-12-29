@@ -13,6 +13,7 @@ from aiohttp import WSMsgType, web
 
 import config
 from midi_handler import MidiHandler
+from presets_manager import PresetsManager, sanitize_preset_name
 from songs_manager import DEFAULT_SCROLL_SPEED, SongsManager, sanitize_song_id
 from window_manager import WindowManager
 from window_ops.win32_input import SUPPORTED_KEYS
@@ -27,6 +28,7 @@ STATIC_FILES: Tuple[Tuple[str, str], ...] = (
     ("chord_renderer.js", "application/javascript"),
     ("tuner_overlay.js", "application/javascript"),
     ("remote_tab.js", "application/javascript"),
+    ("presets_ui.js", "application/javascript"),
 )
 
 
@@ -59,10 +61,16 @@ class WebServer:
         midi_handler: MidiHandler,
         songs_manager: SongsManager,
         web_dir: str = config.WEB_DIR,
+        presets_manager: Optional[PresetsManager] = None,
     ) -> None:
         self.window_manager = window_manager
         self.midi_handler = midi_handler
         self.songs_manager = songs_manager
+        self.presets_manager = presets_manager or PresetsManager(
+            config.PRESETS_DIR,
+            config.PRESET_STATE_FILE,
+            fx_bank_getter=getattr(window_manager, "get_fx_bank_path", None),
+        )
         self.web_dir = os.path.abspath(web_dir)
 
         self._clients: Dict[web.WebSocketResponse, str] = {}
@@ -90,6 +98,12 @@ class WebServer:
         app.router.add_post("/api/songs", self._handle_create_song)
         app.router.add_put("/api/songs/{song_id}", self._handle_update_song)
         app.router.add_delete("/api/songs/{song_id}", self._handle_delete_song)
+
+        app.router.add_get("/api/presets", self._handle_list_presets)
+        app.router.add_post("/api/presets/save", self._handle_save_bank)
+        app.router.add_post("/api/presets/save-as", self._handle_save_preset_as)
+        app.router.add_post("/api/presets/load", self._handle_load_preset)
+        app.router.add_delete("/api/presets/{name}", self._handle_delete_preset)
 
         app.router.add_get("/ws", self._handle_ws)
         return app
@@ -197,6 +211,129 @@ class WebServer:
             return web.json_response({"error": "Song not found"}, status=404)
         return web.json_response({"deleted": song_id})
 
+    async def _handle_list_presets(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "presets": self.presets_manager.list_presets(),
+                "state": self.presets_manager.get_state(),
+            }
+        )
+
+    async def _handle_save_bank(self, _request: web.Request) -> web.Response:
+        if self._restarting:
+            return web.json_response({"ok": False, "error": "SAVIHost 再起動中です"}, status=409)
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(None, self.window_manager.save_bank)
+        if not res.get("ok"):
+            return web.json_response(res, status=500)
+        state = self.presets_manager.mark_quick_saved(res.get("path"))
+        await self.broadcast_state(refresh_audio=False, use_cached_window=True)
+        return web.json_response({"ok": True, "state": state, "path": res.get("path")})
+
+    async def _handle_save_preset_as(self, request: web.Request) -> web.Response:
+        if self._restarting:
+            return web.json_response({"ok": False, "error": "SAVIHost 再起動中です"}, status=409)
+        payload = await self._parse_json_object(request)
+        if payload is None:
+            return web.json_response({"ok": False, "error": "Invalid JSON object"}, status=400)
+        try:
+            name = sanitize_preset_name(str(payload.get("name") or ""))
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        overwrite = bool(payload.get("overwrite", False))
+
+        # Check conflict before triggering Save Bank
+        existing_names = {str(item["name"]) for item in self.presets_manager.list_presets()}
+        if name in existing_names and not overwrite:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "exists": True,
+                    "name": name,
+                    "error": f"同名の {name}.vstpreset が既に存在します",
+                },
+                status=409,
+            )
+
+        loop = asyncio.get_running_loop()
+        save_res = await loop.run_in_executor(None, self.window_manager.save_bank)
+        if not save_res.get("ok"):
+            return web.json_response(save_res, status=500)
+
+        bank_path = save_res.get("path")
+        if not bank_path:
+            return web.json_response({"ok": False, "error": "FX_Bank パスが取得できませんでした"}, status=500)
+
+        try:
+            res = self.presets_manager.save_as(name, bank_path, overwrite=overwrite)
+        except FileExistsError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "exists": True,
+                    "name": name,
+                    "error": f"同名の {name}.vstpreset が既に存在します",
+                },
+                status=409,
+            )
+        except (ValueError, OSError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+        await self.broadcast_state(refresh_audio=False, use_cached_window=True)
+        return web.json_response({"ok": True, **res})
+
+    async def _handle_load_preset(self, request: web.Request) -> web.Response:
+        if self._restarting:
+            return web.json_response({"ok": False, "error": "SAVIHost 再起動中です"}, status=409)
+        payload = await self._parse_json_object(request)
+        if payload is None:
+            return web.json_response({"ok": False, "error": "Invalid JSON object"}, status=400)
+        try:
+            name = sanitize_preset_name(str(payload.get("name") or ""))
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        bank_path = self.window_manager.get_fx_bank_path()
+        if not bank_path:
+            return web.json_response({"ok": False, "error": "FX_Bank パスを取得できませんでした"}, status=500)
+
+        existing = {str(item["name"]) for item in self.presets_manager.list_presets()}
+        if name not in existing:
+            return web.json_response({"ok": False, "error": "プリセットが見つかりません"}, status=404)
+
+        loop = asyncio.get_running_loop()
+        self._restarting = True
+        await self._broadcast_state(refresh_audio=False, use_cached_window=True)
+        try:
+            # Stop SAVIHost first so it cannot overwrite FX_Bank on exit
+            await loop.run_in_executor(None, self.window_manager.stop_stadium)
+            res = self.presets_manager.load_preset(name, bank_path)
+            await loop.run_in_executor(None, self.window_manager.start_loopmidi)
+            ok = await loop.run_in_executor(None, self.window_manager.start_and_align_stadium)
+            if not ok:
+                return web.json_response(
+                    {"ok": False, "error": "プリセットは反映しましたが、SAVIHost の再起動整列に失敗しました", "state": res["state"]},
+                    status=500,
+                )
+            return web.json_response({"ok": True, **res})
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+        finally:
+            self._restarting = False
+            await self.broadcast_state()
+
+    async def _handle_delete_preset(self, request: web.Request) -> web.Response:
+        try:
+            name = sanitize_preset_name(request.match_info["name"])
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        try:
+            res = self.presets_manager.delete_preset(name)
+        except FileNotFoundError:
+            return web.json_response({"ok": False, "error": "プリセットが見つかりません"}, status=404)
+        await self.broadcast_state(refresh_audio=False, use_cached_window=True)
+        return web.json_response({"ok": True, **res})
+
     @property
     def remote_client_count(self) -> int:
         return sum(1 for tab in self._clients.values() if tab == "remote")
@@ -243,6 +380,7 @@ class WebServer:
             "remote_mode": self.window_manager.get_remote_mode(),
             "remote_target": self.window_manager.get_remote_target_kind() or "main",
             "window": window_size,
+            "preset": self.presets_manager.get_state(),
         }
 
     async def broadcast_state(

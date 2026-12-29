@@ -378,6 +378,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -406,6 +407,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_capture_mss_pil", return_value=blank),
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "detect_and_cache_tuner_pos") as mock_tuner,
+            patch.object(wm, "detect_and_cache_tap_tempo_pos") as mock_tap,
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -414,6 +416,7 @@ class TestWindowManager(unittest.TestCase):
         self.assertFalse(ok)
         self.assertFalse(wm._is_aligned)
         mock_tuner.assert_not_called()
+        mock_tap.assert_not_called()
         self.assertIn((1001, 1072), [(c[4], c[5]) for c in set_pos_calls])
 
     def test_align_retries_drag_when_bounds_unchanged(self) -> None:
@@ -440,6 +443,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -475,6 +479,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -534,6 +539,9 @@ class TestWindowManager(unittest.TestCase):
 
             def cancel_pending_align(self):
                 pass
+
+            def get_fx_bank_path(self):
+                return None
 
         class _FakeMidi:
             def __init__(self, **_kwargs):
@@ -608,6 +616,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.028)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -642,6 +651,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_activate_stadium", return_value=True),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.015)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -670,6 +680,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_capture_client_image", return_value=already),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.015)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -699,6 +710,7 @@ class TestWindowManager(unittest.TestCase):
             patch.object(wm, "_capture_client_image", return_value=already),
             patch.object(wm, "_drag_screen_points") as mock_drag,
             patch.object(wm, "detect_and_cache_tuner_pos", return_value=(0.818, 0.018)),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=(0.930, 0.054)),
             patch.object(wm, "_sleep_interruptible", return_value=True),
             patch("window_manager.time.sleep"),
         ):
@@ -707,6 +719,118 @@ class TestWindowManager(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(wm._aligned_client_size, (1080, 1580))
         mock_drag.assert_not_called()
+
+    def test_click_tap_tempo_fast_path_and_fallback(self) -> None:
+        wm = WindowManager()
+        wm._tap_tempo_rel_pos = (0.93, 0.05)
+        mouse_events = []
+
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 1080, 1580))),
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch.object(wm, "_is_stadium_foreground", return_value=True),
+            patch.object(wm, "_activate_stadium") as mock_activate,
+            patch("window_manager.get_virtual_screen", return_value=(0, 0, 1440, 1920)),
+            patch("window_manager._send_mouse_input", side_effect=lambda x, y, f: mouse_events.append((x, y, f))),
+            patch("window_manager.time.sleep"),
+        ):
+            self.assertTrue(wm.click_tap_tempo())
+            mock_activate.assert_not_called()
+            self.assertEqual(len(mouse_events), 3)
+
+        # Uncached position triggers detection once, falls back to config, and activates if not foreground
+        wm._tap_tempo_rel_pos = None
+        mouse_events.clear()
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 1080, 1580))),
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch.object(wm, "detect_and_cache_tap_tempo_pos", return_value=None) as mock_detect,
+            patch.object(wm, "_is_stadium_foreground", return_value=False),
+            patch.object(wm, "_activate_stadium", return_value=True) as mock_activate,
+            patch("window_manager.get_virtual_screen", return_value=(0, 0, 1440, 1920)),
+            patch("window_manager._send_mouse_input", side_effect=lambda x, y, f: mouse_events.append((x, y, f))),
+            patch("window_manager.time.sleep"),
+        ):
+            self.assertTrue(wm.click_tap_tempo())
+            mock_detect.assert_called_once_with(100)
+            mock_activate.assert_called_once_with(target_hwnd=100)
+            self.assertEqual(len(mouse_events), 3)
+
+    def test_click_tap_tempo_safety_guards(self) -> None:
+        wm = WindowManager()
+        wm._tap_tempo_rel_pos = (0.93, 0.05)
+
+        # Blocked in desktop remote mode
+        wm.set_remote_mode("desktop")
+        self.assertFalse(wm.click_tap_tempo())
+        wm.set_remote_mode("app")
+
+        # Blocked while tuner overlay is open
+        wm._tuner_open = True
+        self.assertFalse(wm.click_tap_tempo())
+        wm._tuner_open = False
+
+        # Blocked while dragging
+        wm._is_dragging = True
+        self.assertFalse(wm.click_tap_tempo())
+        wm._is_dragging = False
+
+        # Blocked when active target is a popup menu / dialog / aux window
+        with patch.object(wm, "_find_target_info", return_value=("dialog:Save", 200, (0, 0, 600, 400))):
+            self.assertFalse(wm.click_tap_tempo())
+
+        # Blocked when minimized
+        with (
+            patch.object(wm, "_find_target_info", return_value=("main", 100, (0, 0, 1080, 1580))),
+            patch("window_manager.win32gui.IsIconic", return_value=True),
+        ):
+            self.assertFalse(wm.click_tap_tempo())
+
+    def test_detect_and_cache_tap_tempo_pos_retries_once_on_miss(self) -> None:
+        wm = WindowManager()
+        img = Image.new("RGB", (1080, 1580), (24, 24, 24))
+        with (
+            patch("window_manager.win32gui.IsIconic", return_value=False),
+            patch.object(wm, "_capture_client_image", side_effect=[img, img]) as mock_cap,
+            patch("window_manager.find_tap_tempo_button", side_effect=[None, (1004, 86, 0.95)]),
+            patch("window_manager.time.sleep"),
+        ):
+            pos = wm.detect_and_cache_tap_tempo_pos(100)
+
+        self.assertIsNotNone(pos)
+        self.assertEqual(mock_cap.call_count, 2)
+        self.assertAlmostEqual(pos[0], 1004 / 1079, places=4)
+        self.assertAlmostEqual(pos[1], 86 / 1579, places=4)
+        self.assertEqual(wm._tap_tempo_rel_pos, pos)
+
+    def test_save_bank_handles_not_running_and_success(self) -> None:
+        import tempfile
+
+        wm = WindowManager()
+        with patch.object(wm, "find_stadium_hwnd", return_value=None):
+            res = wm.save_bank(timeout=0.2)
+            self.assertFalse(res["ok"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bank_path = os.path.join(tmp, "Default.vstpreset")
+            with open(bank_path, "wb") as f:
+                f.write(b"v1")
+
+            def _fake_post(hwnd, msg, wparam, lparam):
+                with open(bank_path, "wb") as wf:
+                    wf.write(b"v2_saved")
+                return None  # pywin32 PostMessage returns None on success
+
+            with (
+                patch.object(wm, "find_stadium_hwnd", return_value=12345),
+                patch.object(wm, "get_fx_bank_path", return_value=bank_path),
+                patch("window_manager.win32gui.PostMessage", side_effect=_fake_post) as mock_post,
+            ):
+                res = wm.save_bank(timeout=0.5)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["path"], bank_path)
+            self.assertEqual(mock_post.call_args[0][2], config.SAVIHOST_CMD_SAVE_BANK)
 
 
 if __name__ == "__main__":

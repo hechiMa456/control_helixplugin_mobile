@@ -1,4 +1,5 @@
 import { initLiveTab } from "/live_tab.js";
+import { initPresetsUi } from "/presets_ui.js";
 import { initRemoteTab } from "/remote_tab.js";
 
 // Block multi-touch / pinch-zoom globally EXCEPT on the remote canvas (custom pinch/pan)
@@ -75,6 +76,7 @@ const liveTab = initLiveTab({
   sendToggleTuner: () => sendJson({ type: "toggle_tuner" }),
   sendTunerPointer: (type, x, y) => sendJson({ type, x, y, target: "tuner" }),
 });
+const presetsUi = initPresetsUi();
 const remoteTab = initRemoteTab({
   sendPointer: (type, x, y) => sendJson({ type, x, y }),
   sendRightClick: (x, y) => sendJson({ type: "right_click", x, y }),
@@ -125,6 +127,7 @@ function setActiveTab(tab) {
     remoteTab.onActivate();
   } else {
     remoteTab.onDeactivate();
+    presetsUi.closePopovers();
     liveTab.onActivate();
   }
   sendJson({ type: "set_tab", tab: currentTab });
@@ -303,6 +306,10 @@ function connectWebSocket() {
           setBadge(midiOutBadge, outOk);
           setBadge(audioBadge, data.audio_ok);
           remoteTab.setRestarting(Boolean(data.restarting));
+          presetsUi.setRestarting(Boolean(data.restarting));
+          if (data.preset) {
+            presetsUi.applyState(data.preset);
+          }
           if (typeof data.remote_mode === "string") {
             remoteTab.setRemoteMode(data.remote_mode);
           }
@@ -346,6 +353,7 @@ function connectWebSocket() {
     setBadge(midiOutBadge, false);
     setBadge(audioBadge, false);
     remoteTab.setRestarting(false);
+    presetsUi.setRestarting(false);
     liveTab.setTunerOpen(false);
     if (!reconnectTimer) {
       reconnectTimer = setTimeout(connectWebSocket, 1200);

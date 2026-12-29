@@ -9,6 +9,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from midi_handler import MidiHandler
+from presets_manager import PresetsManager
 from songs_manager import DEFAULT_SCROLL_SPEED, SongsManager
 from web_server import STATIC_FILES, WebServer
 
@@ -32,6 +33,32 @@ class FakeWindowManager:
         self.audio_calls = []
         self.cached_size_calls = 0
         self.window_size_calls = 0
+        self.fx_bank_path = None
+        self.events = []
+        self.save_bank_ok = True
+
+    def get_fx_bank_path(self):
+        return self.fx_bank_path
+
+    def save_bank(self):
+        self.events.append("save_bank")
+        if not self.save_bank_ok or not self.fx_bank_path:
+            return {"ok": False, "path": self.fx_bank_path, "error": "failed"}
+        with open(self.fx_bank_path, "wb") as f:
+            f.write(b"SAVED_PRESET_DATA")
+        return {"ok": True, "path": self.fx_bank_path, "size": 17, "method": "wm_command"}
+
+    def stop_stadium(self):
+        self.events.append("stop_stadium")
+        return True
+
+    def start_loopmidi(self):
+        self.events.append("start_loopmidi")
+        return True
+
+    def start_and_align_stadium(self):
+        self.events.append("start_and_align_stadium")
+        return True
 
     def get_window_size(self):
         self.window_size_calls += 1
@@ -135,12 +162,22 @@ class TestWebServer(AioHTTPTestCase):
     async def get_application(self):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.fake_wm = FakeWindowManager()
+        self.fake_wm.fx_bank_path = os.path.join(self._tmpdir.name, "Default.vstpreset")
+        with open(self.fake_wm.fx_bank_path, "wb") as f:
+            f.write(b"INITIAL_BANK")
         self.midi = MidiHandler()
-        self.songs = SongsManager(self._tmpdir.name)
+        self.songs = SongsManager(os.path.join(self._tmpdir.name, "songs"))
+        presets_dir = os.path.join(self._tmpdir.name, "presets")
+        self.presets = PresetsManager(
+            presets_dir,
+            os.path.join(presets_dir, ".state.json"),
+            fx_bank_getter=self.fake_wm.get_fx_bank_path,
+        )
         self.web_server = WebServer(
             window_manager=self.fake_wm,
             midi_handler=self.midi,
             songs_manager=self.songs,
+            presets_manager=self.presets,
         )
         return self.web_server.app
 
@@ -364,6 +401,54 @@ class TestWebServer(AioHTTPTestCase):
                 self.assertTrue(tstate["tuner_open"])
                 self.assertEqual(self.fake_wm.audio_calls[-1], (False, float("inf")))
                 self.assertEqual(self.fake_wm.window_size_calls, 0)
+
+    async def test_presets_api_save_overwrite_load_and_delete(self) -> None:
+        # 1. Quick save updates FX_Bank and state
+        resp = await self.client.post("/api/presets/save")
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertIsNotNone(data["state"]["last_saved_at"])
+
+        # 2. Save As (Japanese name) creates backup in presets/
+        resp = await self.client.post("/api/presets/save-as", json={"name": "桜のあと"})
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertEqual(data["name"], "桜のあと")
+        self.assertEqual(data["state"]["current_name"], "桜のあと")
+
+        # 3. Duplicate name without overwrite returns 409 conflict without triggering Save Bank again
+        self.fake_wm.events.clear()
+        resp = await self.client.post("/api/presets/save-as", json={"name": "桜のあと", "overwrite": False})
+        self.assertEqual(resp.status, 409)
+        conflict = await resp.json()
+        self.assertTrue(conflict["exists"])
+        self.assertEqual(self.fake_wm.events, [])
+
+        # 4. Overwrite succeeds
+        resp = await self.client.post("/api/presets/save-as", json={"name": "桜のあと", "overwrite": True})
+        self.assertEqual(resp.status, 200)
+
+        # 5. Load stops SAVIHost before copying, then relaunches & aligns
+        self.fake_wm.events.clear()
+        resp = await self.client.post("/api/presets/load", json={"name": "桜のあと"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            self.fake_wm.events,
+            ["stop_stadium", "start_loopmidi", "start_and_align_stadium"],
+        )
+
+        # 6. List shows current preset
+        resp = await self.client.get("/api/presets")
+        self.assertEqual(resp.status, 200)
+        plist = (await resp.json())["presets"]
+        self.assertEqual(len(plist), 1)
+        self.assertTrue(plist[0]["is_current"])
+
+        # 7. Delete removes preset and resets active name to Default
+        resp = await self.client.delete("/api/presets/桜のあと")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual((await resp.json())["state"]["current_name"], "Default")
 
 
 if __name__ == "__main__":

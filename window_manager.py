@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 import time
+import winreg
 from typing import Callable, Optional, Tuple
 
 import win32con
@@ -18,6 +20,7 @@ from window_ops.image_recognition import (
     detect_tuner_popover,
     find_left_edge_reveal_bar,
     find_resize_handle,
+    find_tap_tempo_button,
     find_tuner_button,
 )
 from window_ops.screen_capture import ScreenCapturer, encode_jpeg
@@ -119,6 +122,7 @@ class WindowManager:
         self._remote_mode: str = "app"  # "app" | "desktop"
 
         self._tuner_rel_pos: Optional[Tuple[float, float]] = None
+        self._tap_tempo_rel_pos: Optional[Tuple[float, float]] = None
         self._is_aligned: bool = False
         self._aligned_hwnd: Optional[int] = None
         self._aligned_client_size: Optional[Tuple[int, int]] = None
@@ -681,6 +685,7 @@ class WindowManager:
 
                 print(f"[Window] aligned SAVIHost at ({x}, {y}), client={client_size[0]}x{client_size[1]}")
                 self.detect_and_cache_tuner_pos(hwnd)
+                self.detect_and_cache_tap_tempo_pos(hwnd)
                 if client_size[0] > 0 and client_size[1] > 0:
                     with self._state_lock:
                         self._is_aligned = True
@@ -851,6 +856,8 @@ class WindowManager:
             self._align_gen += 1
         stop_stadium_processes(timeout=timeout)
         was_open = self._clear_tuner_state(clear_rel_pos=True)
+        with self._state_lock:
+            self._tap_tempo_rel_pos = None
         self._reset_aligned_state()
         if was_open:
             self._notify_tuner_state_change()
@@ -868,6 +875,58 @@ class WindowManager:
             time.sleep(0.5)
         time.sleep(0.4)
         return self.start_and_align_stadium(timeout=timeout)
+
+    def get_fx_bank_path(self) -> Optional[str]:
+        """Read SAVIHost's active FX_Bank (.vstpreset) path from HKCU registry."""
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, config.SAVIHOST_LOAD_REG_PATH) as key:
+                value, _ = winreg.QueryValueEx(key, "FX_Bank")
+                if isinstance(value, str) and value.strip():
+                    return os.path.abspath(value.strip())
+        except OSError:
+            pass
+        return None
+
+    def save_bank(self, timeout: float = config.SAVE_BANK_TIMEOUT_SEC) -> dict:
+        """Invoke SAVIHost PlugIn -> Save Bank via WM_COMMAND and verify FX_Bank mtime update."""
+        hwnd = self.find_stadium_hwnd()
+        if not hwnd:
+            return {"ok": False, "path": None, "error": "Helix Stadium Native が起動していません"}
+        bank_path = self.get_fx_bank_path()
+        if not bank_path:
+            return {"ok": False, "path": None, "error": "SAVIHost の FX_Bank パスを取得できませんでした"}
+
+        before_sig: Optional[Tuple[int, int]] = None
+        if os.path.isfile(bank_path):
+            try:
+                st = os.stat(bank_path)
+                before_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                before_sig = None
+
+        try:
+            win32gui.PostMessage(hwnd, win32con.WM_COMMAND, int(config.SAVIHOST_CMD_SAVE_BANK), 0)
+        except Exception as exc:
+            return {"ok": False, "path": bank_path, "error": f"Save Bank コマンドの送信に失敗しました: {exc}"}
+
+        deadline = time.perf_counter() + max(0.2, float(timeout))
+        while time.perf_counter() < deadline:
+            if os.path.isfile(bank_path):
+                try:
+                    st = os.stat(bank_path)
+                    after_sig = (st.st_mtime_ns, st.st_size)
+                    if before_sig is None or after_sig != before_sig:
+                        print(f"[Preset] Save Bank succeeded: {bank_path} ({st.st_size}B)")
+                        return {"ok": True, "path": bank_path, "size": st.st_size, "method": "wm_command"}
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+        return {
+            "ok": False,
+            "path": bank_path,
+            "error": "Save Bank の完了を確認できませんでした（ファイル更新なし）",
+        }
 
     def _activate_stadium(self, target_hwnd: Optional[int] = None) -> bool:
         hwnd = target_hwnd if target_hwnd is not None else self.find_stadium_hwnd()
@@ -956,14 +1015,19 @@ class WindowManager:
         with self._input_lock:
             return _send_named_key(key)
 
-    def detect_and_cache_tuner_pos(self, hwnd: Optional[int] = None) -> Optional[Tuple[float, float]]:
+    def detect_and_cache_tuner_pos(
+        self,
+        hwnd: Optional[int] = None,
+        *,
+        img: Optional[Image.Image] = None,
+    ) -> Optional[Tuple[float, float]]:
         """Capture client area after resize/align and cache normalized tuner button coordinates."""
-        if hwnd is None:
-            hwnd = self.find_stadium_hwnd()
-        if not hwnd or win32gui.IsIconic(hwnd):
-            return None
-
-        img = self._capture_client_image(hwnd)
+        if img is None:
+            if hwnd is None:
+                hwnd = self.find_stadium_hwnd()
+            if not hwnd or win32gui.IsIconic(hwnd):
+                return None
+            img = self._capture_client_image(hwnd)
         if img is None:
             return None
 
@@ -982,6 +1046,47 @@ class WindowManager:
         with self._state_lock:
             self._tuner_rel_pos = (nx, ny)
         print(f"[Window] tuner button detected at ({cx}, {cy}) -> norm=({nx:.4f}, {ny:.4f}) score={score:.3f}")
+        return (nx, ny)
+
+    def detect_and_cache_tap_tempo_pos(
+        self,
+        hwnd: Optional[int] = None,
+        *,
+        img: Optional[Image.Image] = None,
+    ) -> Optional[Tuple[float, float]]:
+        """Capture client area after resize/align and cache normalized TAP tempo button coordinates."""
+        if hwnd is None:
+            hwnd = self.find_stadium_hwnd()
+        if img is None:
+            if not hwnd or win32gui.IsIconic(hwnd):
+                return None
+            img = self._capture_client_image(hwnd)
+        if img is None:
+            return None
+
+        found = find_tap_tempo_button(img)
+        if found is None and hwnd and not win32gui.IsIconic(hwnd):
+            # Retry once briefly in case the first frame caught a TAP LED flash
+            time.sleep(0.12)
+            retry_img = self._capture_client_image(hwnd)
+            if retry_img is not None:
+                img = retry_img
+                found = find_tap_tempo_button(img)
+
+        if found is None:
+            print("[Window] tap tempo button not matched; using fallback coordinates")
+            return None
+
+        w, h = img.size
+        if w <= 0 or h <= 0:
+            return None
+
+        cx, cy, score = found
+        nx = max(0.0, min(1.0, cx / max(1, w - 1)))
+        ny = max(0.0, min(1.0, cy / max(1, h - 1)))
+        with self._state_lock:
+            self._tap_tempo_rel_pos = (nx, ny)
+        print(f"[Window] tap tempo button detected at ({cx}, {cy}) -> norm=({nx:.4f}, {ny:.4f}) score={score:.3f}")
         return (nx, ny)
 
     def _perform_click(
@@ -1114,6 +1219,61 @@ class WindowManager:
             pos = self.detect_and_cache_tuner_pos()
         nx, ny = pos if pos is not None else config.TUNER_ICON_REL_POS
         return self.click_normalized(nx, ny, main_only=True)
+
+    @staticmethod
+    def _is_stadium_foreground(hwnd: int) -> bool:
+        """Return True if hwnd (or one of its child windows) is currently the foreground window."""
+        try:
+            fg = win32gui.GetForegroundWindow()
+            if not fg:
+                return False
+            if fg == hwnd:
+                return True
+            root = win32gui.GetAncestor(fg, win32con.GA_ROOT)
+            return root == hwnd
+        except Exception:
+            return False
+
+    def click_tap_tempo(self, hold_sec: float = 0.015) -> bool:
+        """Click the TAP tempo button with low latency and safety guards against unintended clicks."""
+        if self.get_remote_mode() == "desktop":
+            return False
+        if self.is_tuner_open():
+            return False
+
+        with self._input_lock:
+            if self._is_dragging:
+                return False
+
+            info = self._find_target_info()
+            if not info:
+                return False
+            label, focus_hwnd, rect = info
+            if label != "main" or not focus_hwnd or not rect:
+                return False
+            try:
+                if win32gui.IsIconic(focus_hwnd):
+                    return False
+            except Exception:
+                return False
+
+            with self._state_lock:
+                pos = self._tap_tempo_rel_pos
+            if pos is None:
+                pos = self.detect_and_cache_tap_tempo_pos(focus_hwnd)
+            nx, ny = pos if pos is not None else config.TAP_TEMPO_ICON_REL_POS
+
+            if not self._is_stadium_foreground(focus_hwnd):
+                self._activate_stadium(target_hwnd=focus_hwnd)
+                time.sleep(0.03)
+
+            abs_x, abs_y = normalized_to_virtual_desktop(nx, ny, rect, get_virtual_screen())
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_MOVE)
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTDOWN)
+            time.sleep(hold_sec)
+            _send_mouse_input(abs_x, abs_y, MOUSEEVENTF_LEFTUP)
+            self._last_abs_pos = (abs_x, abs_y)
+            return True
 
     def toggle_tuner(self) -> bool:
         """Ensure SAVIHost is aligned, toggle the PC tuner popover, and detect its open/closed state."""
@@ -1285,6 +1445,7 @@ __all__ = [
     "enable_dpi_awareness",
     "find_left_edge_reveal_bar",
     "find_resize_handle",
+    "find_tap_tempo_button",
     "find_tuner_button",
     "get_virtual_screen",
     "get_work_area",

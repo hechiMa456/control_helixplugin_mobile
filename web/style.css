@@ -857,7 +857,421 @@ html, body {
   cursor: pointer;
 }
 
-/* 10. Utilities */
+/* 10. Preset Bar, Split Button, Dropdown, Toast & Modals */
+.preset-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 20;
+}
+
+.preset-select-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--subbar-bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.preset-select-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.preset-select-btn:focus-visible,
+.save-split-main:focus-visible,
+.save-split-arrow:focus-visible,
+.preset-dd-item:focus-visible,
+.preset-item-load:focus-visible,
+.preset-delete-btn:focus-visible,
+.preset-name-input:focus-visible,
+.modal-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.preset-select-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.preset-note-icon {
+  color: var(--chord);
+  flex-shrink: 0;
+}
+
+.preset-select-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.preset-select-name {
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-select-sub {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.save-split-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.save-split-btn {
+  display: inline-flex;
+  align-items: stretch;
+  height: 42px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+}
+
+.save-split-main,
+.save-split-arrow {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.save-split-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 13px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.save-split-arrow {
+  width: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--accent);
+  border-left: 1px solid rgba(56, 189, 248, 0.42);
+}
+
+.save-split-main:hover:not(:disabled),
+.save-split-arrow:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.28);
+}
+
+.save-split-arrow[aria-expanded="true"] {
+  background: var(--accent);
+  color: var(--dark-ink);
+}
+
+.save-split-main:disabled,
+.save-split-arrow:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.preset-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 228px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--toolbar-bg);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58);
+  z-index: 40;
+}
+
+.preset-dd-item {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease;
+}
+
+.preset-dd-item:hover {
+  background: var(--accent-soft);
+}
+
+.preset-dd-item svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.preset-dd-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.preset-dd-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.preset-dd-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+
+.preset-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.65);
+  background: rgba(17, 24, 39, 0.96);
+  color: #bbf7d0;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.52);
+  white-space: nowrap;
+  max-width: calc(100vw - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 160;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.preset-toast.is-error {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.modal-card-sm {
+  max-width: 420px;
+}
+
+.modal-body {
+  overscroll-behavior: contain;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.preset-name-input {
+  width: 100%;
+  min-height: 42px;
+  font-size: 15px;
+}
+
+.inline-feedback {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inline-feedback.is-error {
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.inline-feedback.is-warn {
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: var(--chord-soft);
+  color: var(--chord-text-soft);
+}
+
+.modal-actions-end {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.modal-action-btn {
+  min-height: 40px;
+  padding: 0 14px;
+}
+
+.preset-empty {
+  padding: 16px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.preset-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preset-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--subbar-bg);
+}
+
+.preset-item.current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.preset-item-load {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.preset-item-load:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.preset-item-load.is-confirm {
+  background: var(--chord-soft);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.55);
+}
+
+.preset-item-load.is-confirm .preset-item-meta {
+  color: var(--chord-text-soft);
+}
+
+.preset-item-title {
+  width: 100%;
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-item-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+
+.preset-item-actions {
+  display: flex;
+  align-items: center;
+  padding-right: 4px;
+  flex-shrink: 0;
+}
+
+.preset-current-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.24);
+  color: #e0f2fe;
+}
+
+.preset-delete-btn {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.preset-delete-btn.is-confirm {
+  background: #dc2626;
+  border-color: #ef4444;
+  color: #fff;
+}
+
+.preset-load-note {
+  margin: 4px 0 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preset-select-btn,
+  .save-split-main,
+  .save-split-arrow,
+  .preset-dd-item,
+  .preset-toast {
+    transition: none;
+  }
+}
+
+/* 11. Utilities */
 .hidden {
   display: none;
 }
