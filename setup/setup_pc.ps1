@@ -37,6 +37,7 @@ $ErrorActionPreference = "Continue"
 
 $SetupDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = Split-Path -Parent $SetupDir
+$EffectSystemRoot = Split-Path -Parent $RepoDir
 $LogDir = Join-Path $SetupDir "logs"
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -327,16 +328,10 @@ try {
     powercfg /h off
     Set-RegValue "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" "HiberbootEnabled" 0
 
-    # 個別 USB デバイスの省電力サスペンド無効化
-    Get-PnpDevice -Class USB -Status OK -ErrorAction SilentlyContinue | ForEach-Object {
-        $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters"
-        if (Test-Path $dp) {
-            Set-RegValue $dp "EnhancedPowerManagementEnabled" 0
-            Set-RegValue $dp "AllowIdleIrpInD3" 0
-            Set-RegValue $dp "SelectiveSuspendEnabled" 0
-            Set-RegValue $dp "DeviceSelectiveSuspended" 0
-        }
-    }
+    # Note: USB セレクティブサスペンド無効化は上の powercfg 設定のみを使用します。
+    # Get-PnpDevice -Class USB で PCI xHCI コントローラー等まで Device Parameters に
+    # EnhancedPowerManagementEnabled / AllowIdleIrpInD3 / SelectiveSuspendEnabled / DeviceSelectiveSuspended
+    # を書き込むと、非標準設定が残るため廃止しました。
 
     # 有線 LAN（Wi-Fi/BT/仮想アダプタ以外）の省電力・EEE無効化（汎用検出）
     $wiredNics = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
@@ -380,7 +375,7 @@ try {
     # Defender 除外パス・プロセス（リアルタイム保護は標準モードでは維持）
     $docsDir = [Environment]::GetFolderPath("MyDocuments")
     $excludePaths = @(
-        "C:\EffectSystem",
+        $EffectSystemRoot,
         $RepoDir,
         "C:\Program Files\Common Files\VST3",
         "C:\ProgramData\Line 6",
@@ -592,7 +587,7 @@ try {
     # ------------------------------------------------------------
     Write-Section "9. 最終チェック（自動項目・手動準備項目）"
 
-    $stadiumPath = "C:\EffectSystem\HelixStadiumNative\Helix Stadium Native (x64).exe"
+    $stadiumPath = Join-Path $EffectSystemRoot "HelixStadiumNative\Helix Stadium Native (x64).exe"
     $checks = @(
         @{ Label = "Python"; OK = [bool](Find-PythonExe); Detail = (Find-PythonExe) },
         @{ Label = "loopMIDI.exe"; OK = (Test-Path "C:\Program Files (x86)\Tobias Erichsen\loopMIDI\loopMIDI.exe"); Detail = "winget: TobiasErichsen.loopMIDI" },

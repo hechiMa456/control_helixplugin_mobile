@@ -1,4 +1,4 @@
-"""Plain-text song / chord chart storage manager for C:\\EffectSystem\\ControlGUI\\songs."""
+"""Plain-text song / chord chart storage manager for the controlgui songs directory."""
 
 from __future__ import annotations
 

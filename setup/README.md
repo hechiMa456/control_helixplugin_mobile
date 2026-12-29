@@ -4,11 +4,11 @@
 
 ## 使い方（新規 PC）
 
-1. リポジトリを取得します（推奨配置：`C:\EffectSystem\controlgui`）：
+1. リポジトリを取得します（例：`C:\Users\hechiMa\EffectSystem\controlgui`）：
    ```powershell
-   git clone https://github.com/hechiMa456/control_helixplugin_mobile.git C:\EffectSystem\controlgui
+   git clone https://github.com/hechiMa456/control_helixplugin_mobile.git C:\Users\hechiMa\EffectSystem\controlgui
    ```
-   ※ 別フォルダに置いた場合でも、自動起動タスク（`\EffectSystem`）はその配置先の `EffectSystem.bat` を自動参照します。
+   ※ 別フォルダに置いた場合でも、`config.py` は親ディレクトリ基準で `HelixStadiumNative` を参照し、自動起動タスク（`\EffectSystem`）はその配置先の `EffectSystem.bat` を自動参照します。
 
 2. `setup\Run_Setup.bat` をダブルクリック（UAC 許可）します。
 
@@ -22,7 +22,7 @@
      - `[3] 1440x2160 @ 60Hz`（さらに縦長）
 
 4. 手動で必要な項目（スクリプト末尾のチェックリストに表示されます）：
-   - **Helix Stadium Native (x64)**（SAVIHost + `.vst3` + ライセンス）を `C:\EffectSystem\HelixStadiumNative\` へ配置
+   - **Helix Stadium Native (x64)**（SAVIHost + `.vst3` + ライセンス）を本リポジトリと同じ親フォルダ内の `HelixStadiumNative\`（例：`C:\Users\hechiMa\EffectSystem\HelixStadiumNative\`）へ配置
    - **ZOOM UAC-2** ドライバのインストール（別 I/F を使う場合は `config.py` の `AUDIO_DEVICE_KEYWORD` を調整）
    - PC 再起動
 

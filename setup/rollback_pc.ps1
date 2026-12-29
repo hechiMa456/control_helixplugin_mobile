@@ -28,6 +28,39 @@ powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e
 powercfg /h on
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" -Name "HiberbootEnabled" -Value 1 -ErrorAction SilentlyContinue
 
+# 2.5. 旧 setup_pc.ps1 が PCI/USB Device Parameters に書き込んだ省電力レジストリ値を削除
+$usbPowerValues = @("EnhancedPowerManagementEnabled", "AllowIdleIrpInD3", "SelectiveSuspendEnabled", "DeviceSelectiveSuspended")
+Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI", "HKLM:\SYSTEM\CurrentControlSet\Enum\USB" -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+        $dp = Join-Path $_.PSPath "Device Parameters"
+        if (-not (Test-Path $dp)) { return }
+        $k = Get-Item $dp -ErrorAction SilentlyContinue
+        if (-not $k) { return }
+        $vNames = $k.GetValueNames()
+        $allMatch = $true
+        foreach ($req in @("EnhancedPowerManagementEnabled", "AllowIdleIrpInD3", "SelectiveSuspendEnabled")) {
+            if (($vNames -notcontains $req) -or
+                ($k.GetValueKind($req) -ne [Microsoft.Win32.RegistryValueKind]::DWord) -or
+                ($k.GetValue($req) -ne 0)) {
+                $allMatch = $false
+                break
+            }
+        }
+        if ($allMatch) {
+            $removed = @()
+            foreach ($n in $usbPowerValues) {
+                if (($vNames -contains $n) -and ($k.GetValueKind($n) -eq [Microsoft.Win32.RegistryValueKind]::DWord)) {
+                    Remove-ItemProperty -Path $dp -Name $n -ErrorAction SilentlyContinue
+                    $removed += $n
+                }
+            }
+            if ($removed.Count -gt 0) {
+                Write-Host "  [REMOVED] $($k.Name) -> $($removed -join ', ')" -ForegroundColor Green
+            }
+        }
+    }
+}
+
 # 3. VBS / BCD 復元
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard" -Name "EnableVirtualizationBasedSecurity" -Value 1 -ErrorAction SilentlyContinue
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -Name "Enabled" -Value 1 -ErrorAction SilentlyContinue
