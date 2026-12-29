@@ -30,28 +30,39 @@ def convert_cc20_curve(cc_value: int, curve_type: str = "A") -> int:
 
 
 class MidiHandler:
-    """Handles MIDI Captain -> PYtoHSN routing, CC#20 transforms, CC#22 output level, and Tuner click."""
+    """Handles MIDI Captain -> PYtoHSN routing, CC#20 transforms, CC#22 output level, Tuner, and Tap Tempo."""
 
     def __init__(
         self,
         on_tuner_trigger: Optional[Callable[[], None]] = None,
+        on_tap_tempo_trigger: Optional[Callable[[], None]] = None,
         on_status_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_tuner_trigger = on_tuner_trigger
+        self._on_tap_tempo_trigger = on_tap_tempo_trigger
         self._on_status_change = on_status_change
         self._out_lock = threading.Lock()
+        self._mc_out_lock = threading.Lock()
         self._in_lock = threading.Lock()
         self._timer_lock = threading.Lock()
 
         self._inport = None
         self._outport = None
+        self._mc_outport = None
         self._input_port_name: Optional[str] = None
         self._output_port_name: Optional[str] = None
+        self._mc_output_port_name: Optional[str] = None
 
         self._cc20_above_threshold = False
         self._cc20_below_timer: Optional[threading.Timer] = None
         self._cc20_threshold = config.CC20_THRESHOLD
         self._cc20_timer_delay = config.CC20_TIMER_DELAY
+
+        self._last_tap_down_at: Optional[float] = None
+        self._tap_sequence_count = 0
+        self._tap_intervals_ms: list[float] = []
+        self._tap_timeout_sec = config.TAP_TEMPO_SEQUENCE_TIMEOUT_SEC
+        self._tap_avg_window = max(1, int(config.TAP_TEMPO_AVG_WINDOW))
 
         self._output_level = config.DEFAULT_OUTPUT_LEVEL
         self._stop_event = threading.Event()
@@ -73,6 +84,12 @@ class MidiHandler:
     def output_connected(self) -> bool:
         with self._out_lock:
             port = self._outport
+            return bool(port and not port.closed)
+
+    @property
+    def mc_output_connected(self) -> bool:
+        with self._mc_out_lock:
+            port = self._mc_outport
             return bool(port and not port.closed)
 
     @property
@@ -158,6 +175,20 @@ class MidiHandler:
             elif log_missing:
                 print(f"[MIDI] output port containing '{config.SEARCH_OUTPUT_PORT_NAME}' not found")
 
+        if config.TAP_TEMPO_LED_SYNC_ENABLED and not self.mc_output_connected:
+            out_names = self._safe_get_port_names(mido.get_output_names, "output")
+            mc_out_name = self._find_port(out_names, config.SEARCH_MC_OUTPUT_PORT_NAME)
+            if mc_out_name:
+                try:
+                    with self._mc_out_lock:
+                        self._mc_outport = mido.open_output(mc_out_name)
+                        self._mc_output_port_name = mc_out_name
+                    print(f"[MIDI] opened MC sync output port: {mc_out_name}")
+                except OSError as exc:
+                    print(f"[MIDI] failed to open MC sync output '{mc_out_name}': {exc}")
+            elif log_missing:
+                print(f"[MIDI] MC sync output port containing '{config.SEARCH_MC_OUTPUT_PORT_NAME}' not found")
+
         if not self.input_connected:
             in_names = self._safe_get_port_names(mido.get_input_names, "input")
             input_name = self._find_port(in_names, config.SEARCH_INPUT_PORT_NAME)
@@ -182,7 +213,8 @@ class MidiHandler:
 
     def _reconnect_loop(self) -> None:
         while not self._stop_event.wait(config.MIDI_RECONNECT_INTERVAL):
-            if not self.is_connected:
+            need_mc = config.TAP_TEMPO_LED_SYNC_ENABLED and not self.mc_output_connected
+            if not self.is_connected or need_mc:
                 try:
                     self._try_open_ports(log_missing=False)
                 except Exception as exc:
@@ -218,6 +250,9 @@ class MidiHandler:
                 self._cc20_below_timer.cancel()
                 self._cc20_below_timer = None
             self._cc20_above_threshold = False
+        self._last_tap_down_at = None
+        self._tap_sequence_count = 0
+        self._tap_intervals_ms.clear()
 
         with self._in_lock:
             if self._inport and not self._inport.closed:
@@ -236,6 +271,15 @@ class MidiHandler:
                     pass
             self._outport = None
             self._output_port_name = None
+
+        with self._mc_out_lock:
+            if self._mc_outport and not self._mc_outport.closed:
+                try:
+                    self._mc_outport.close()
+                except Exception:
+                    pass
+            self._mc_outport = None
+            self._mc_output_port_name = None
         print("[MIDI] stopped")
 
     def send_cc(self, control: int, value: int, channel: int = 0) -> bool:
@@ -253,6 +297,30 @@ class MidiHandler:
                 return True
             except Exception as exc:
                 print(f"[MIDI TX] CC#{ctl} send error: {exc}")
+                return False
+
+    def send_tap_tempo_sync(self, period_ms: float) -> bool:
+        """Send averaged tap period (ms) to MIDI Captain LED sync as 14-bit CC pair on ch15."""
+        if not config.TAP_TEMPO_LED_SYNC_ENABLED:
+            return False
+        rounded = int(round(period_ms))
+        if rounded < config.TAP_TEMPO_MIN_PERIOD_MS or rounded > config.TAP_TEMPO_MAX_PERIOD_MS:
+            return False
+        msb = (rounded >> 7) & 0x7F
+        lsb = rounded & 0x7F
+        ch = max(0, min(15, int(config.TAP_TEMPO_LED_SYNC_CHANNEL)))
+        msg_msb = mido.Message("control_change", channel=ch, control=config.TAP_TEMPO_LED_SYNC_CC_MSB, value=msb)
+        msg_lsb = mido.Message("control_change", channel=ch, control=config.TAP_TEMPO_LED_SYNC_CC_LSB, value=lsb)
+        with self._mc_out_lock:
+            if not self._mc_outport or self._mc_outport.closed:
+                return False
+            try:
+                self._mc_outport.send(msg_msb)
+                self._mc_outport.send(msg_lsb)
+                self._debug(f"[TapTempo] LED sync TX ch={ch} period={rounded}ms (msb={msb}, lsb={lsb})")
+                return True
+            except Exception as exc:
+                print(f"[TapTempo] LED sync TX error: {exc}")
                 return False
 
     def send_output_level(self, value: int) -> int:
@@ -311,7 +379,44 @@ class MidiHandler:
             self._output_level = max(0, min(127, int(cc_value)))
         elif cc_number == 20:
             self.handle_cc20_threshold(cc_value)
+        elif cc_number == config.TAP_TEMPO_CC:
+            if cc_value == config.TAP_TEMPO_DOWN_VALUE:
+                now = time.perf_counter()
+                if (
+                    self._last_tap_down_at is not None
+                    and (now - self._last_tap_down_at) <= self._tap_timeout_sec
+                ):
+                    interval_ms = (now - self._last_tap_down_at) * 1000.0
+                    self._tap_sequence_count += 1
+                    self._last_tap_down_at = now
+                    self._tap_intervals_ms.append(interval_ms)
+                    if len(self._tap_intervals_ms) > self._tap_avg_window:
+                        self._tap_intervals_ms = self._tap_intervals_ms[-self._tap_avg_window:]
+                    avg_ms = sum(self._tap_intervals_ms) / len(self._tap_intervals_ms)
+                    synced = self.send_tap_tempo_sync(avg_ms)
+                    if config.TAP_TEMPO_LOG_INTERVALS or config.DEBUG_MODE:
+                        inst_bpm = (60000.0 / interval_ms) if interval_ms > 0 else 0.0
+                        avg_bpm = (60000.0 / avg_ms) if avg_ms > 0 else 0.0
+                        sync_note = f" sync={round(avg_ms)}ms" if synced else ""
+                        print(
+                            f"[TapTempo] down #{self._tap_sequence_count} "
+                            f"interval={interval_ms:.1f}ms ({inst_bpm:.1f} BPM) "
+                            f"avg{len(self._tap_intervals_ms)}={avg_ms:.1f}ms ({avg_bpm:.1f} BPM)"
+                            f"{sync_note}"
+                        )
+                    if self._on_tap_tempo_trigger:
+                        self._action_queue.put(self._on_tap_tempo_trigger)
+                else:
+                    self._tap_sequence_count = 1
+                    self._last_tap_down_at = now
+                    self._tap_intervals_ms.clear()
+                    if config.TAP_TEMPO_LOG_INTERVALS or config.DEBUG_MODE:
+                        print("[TapTempo] down #1 (waiting for 2nd tap)")
         elif cc_number == config.TUNER_TOGGLE_CC and cc_value in config.TUNER_TOGGLE_VALUES:
+            # Reset tap sequence when TS escalates to long-press tuner toggle
+            self._last_tap_down_at = None
+            self._tap_sequence_count = 0
+            self._tap_intervals_ms.clear()
             if self._on_tuner_trigger:
                 self._action_queue.put(self._on_tuner_trigger)
 

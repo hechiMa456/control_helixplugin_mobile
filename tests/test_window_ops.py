@@ -9,12 +9,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image, ImageDraw
 
+import config
 from window_manager import WindowManager
 from window_ops.image_recognition import (
     _template_cache,
     detect_plugin_bounds,
     detect_tuner_popover,
     find_resize_handle,
+    find_tap_tempo_button,
     find_tuner_button,
 )
 from window_ops.screen_capture import encode_jpeg
@@ -292,6 +294,25 @@ class TestWindowOps(unittest.TestCase):
         found_exact = find_resize_handle(dark_bg, plugin_bounds=(985, 1012))
         self.assertIsNotNone(found_exact)
         self.assertEqual((found_exact[2], found_exact[3]), (985, 1012))
+
+    def test_find_tap_tempo_button_matches_template_and_rejects_blank(self) -> None:
+        self.assertTrue(os.path.isfile(config.TAP_TEMPO_TEMPLATE_PATH))
+        with Image.open(config.TAP_TEMPO_TEMPLATE_PATH) as tmpl_file:
+            tmpl = tmpl_file.convert("RGB").copy()
+
+        canvas = Image.new("RGB", (1080, 1580), (16, 16, 16))
+        paste_x, paste_y = 985, 76
+        canvas.paste(tmpl, (paste_x, paste_y))
+
+        found = find_tap_tempo_button(canvas)
+        self.assertIsNotNone(found)
+        cx, cy, score = found
+        self.assertAlmostEqual(cx, paste_x + tmpl.width // 2, delta=2)
+        self.assertAlmostEqual(cy, paste_y + tmpl.height // 2, delta=2)
+        self.assertGreaterEqual(score, 0.90)
+
+        blank = Image.new("RGB", (1080, 1580), (16, 16, 16))
+        self.assertIsNone(find_tap_tempo_button(blank))
 
 
 if __name__ == "__main__":

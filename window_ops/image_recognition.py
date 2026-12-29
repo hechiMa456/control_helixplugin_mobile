@@ -113,16 +113,18 @@ def find_resize_handle(
     return (cx, cy, plug_w, plug_h)
 
 
-def find_tuner_button(
+def _find_button_by_template(
     img: Image.Image,
+    *,
+    template_path: str,
     template_img: Optional[Image.Image] = None,
-    threshold: float = config.TUNER_MATCH_THRESHOLD,
-    search_roi: Tuple[float, float, float, float] = config.TUNER_SEARCH_ROI,
+    threshold: float = 0.70,
+    search_roi: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
     scales: Tuple[float, ...] = (0.8, 0.9, 1.0, 1.1, 1.2),
 ) -> Optional[Tuple[int, int, float]]:
-    """Locate the tuner button center (x, y, score) via multi-scale NCC template matching."""
+    """Locate a UI button center (x, y, score) via multi-scale NCC template matching."""
     if template_img is None:
-        template_img = _load_cached_template(config.TUNER_TEMPLATE_PATH)
+        template_img = _load_cached_template(template_path)
         if template_img is None:
             return None
     else:
@@ -178,6 +180,42 @@ def find_tuner_button(
     if best_center is None or best_score < threshold:
         return None
     return (best_center[0], best_center[1], best_score)
+
+
+def find_tuner_button(
+    img: Image.Image,
+    template_img: Optional[Image.Image] = None,
+    threshold: float = config.TUNER_MATCH_THRESHOLD,
+    search_roi: Tuple[float, float, float, float] = config.TUNER_SEARCH_ROI,
+    scales: Tuple[float, ...] = (0.8, 0.9, 1.0, 1.1, 1.2),
+) -> Optional[Tuple[int, int, float]]:
+    """Locate the tuner button center (x, y, score) via multi-scale NCC template matching."""
+    return _find_button_by_template(
+        img,
+        template_path=config.TUNER_TEMPLATE_PATH,
+        template_img=template_img,
+        threshold=threshold,
+        search_roi=search_roi,
+        scales=scales,
+    )
+
+
+def find_tap_tempo_button(
+    img: Image.Image,
+    template_img: Optional[Image.Image] = None,
+    threshold: float = config.TAP_TEMPO_MATCH_THRESHOLD,
+    search_roi: Tuple[float, float, float, float] = config.TAP_TEMPO_SEARCH_ROI,
+    scales: Tuple[float, ...] = (0.8, 0.9, 1.0, 1.1, 1.2, 1.25, 1.3),
+) -> Optional[Tuple[int, int, float]]:
+    """Locate the TAP tempo button center (x, y, score) via multi-scale NCC template matching."""
+    return _find_button_by_template(
+        img,
+        template_path=config.TAP_TEMPO_TEMPLATE_PATH,
+        template_img=template_img,
+        threshold=threshold,
+        search_roi=search_roi,
+        scales=scales,
+    )
 
 
 def _find_horizontal_border(
